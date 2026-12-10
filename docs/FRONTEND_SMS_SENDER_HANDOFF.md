@@ -10,8 +10,11 @@ Recent backend updates have hardened SMS delivery, cURL timeout resilience, cred
 
 | Area | Update Description | Impact |
 |---|---|---|
-| **cURL Timeout Fast-Fail** | Added `CURLOPT_CONNECTTIMEOUT = 5s` to Semaphore & UniSMS providers. | Prevents 25s+ UI hangs when SMS gateways experience network latency. Requests fail fast within 5s. |
-| **Credit Auto-Refund on Timeout** | Implemented `CreditManager::refundOnTimeout()`. | Automatically refunds deducted wallet credits if a request fails due to a cURL connection timeout (since the provider never received the payload). |
+| **Ambiguous send handling** | Do not replay SMS POSTs after HTTP 408/5xx or after request bytes were uploaded and the response was lost. Safe pre-upload connection failures may still retry. UniSMS 429s return immediately instead of sleeping in the request. | Avoids long inline retry chains and duplicate messages when the provider may already have accepted a send. The UI still needs to treat timeouts/5xx as unconfirmed outcomes. |
+| **Provider diagnostics** | A send failure now records a request-correlated log event; full DNS/TCP/HTTP probes stay in the scheduled health check. | Prevents diagnostics probes from adding multiple seconds (potentially tens of seconds) to an SMS request. |
+| **GHL balance/alerts** | Balance synchronization and low-balance checks are queued per subaccount and processed by a scheduled worker. | GHL latency is removed from the pre-send path; balance fields and alerts become eventually consistent. |
+| **Credit refunds** | Refunds are idempotent and apply only to a confirmed provider request rejection (HTTP 4xx, excluding HTTP 408). | No automatic refund for ambiguous timeouts, provider HTTP 5xx responses, or terminal delivery failures. |
+| **Request diagnostics** | The backend emits request IDs and separate timings for sender resolution, billing, provider send, refund, and message persistence. | Cloud logs can correlate the request and identify which stage consumed time. |
 | **Approved Sender ID Priority** | Updated `SenderResolver.php` resolution logic. | Subaccounts with an approved Sender ID (e.g. `JNKRENTAL`) now reliably route using their approved sender ID without requiring legacy whitelist fallbacks. |
 
 ---
@@ -54,8 +57,9 @@ If the UI includes a Sender ID selector/dropdown, ensure the default selected va
 
 ## 3. Status Badges & Error Handling
 
-- **Connection Timeouts (5s):** The API will return standard failed responses faster. The UI should display the `FAILED` status badge as usual.
-- **Credit Balance:** In the event of a network timeout, credit balances will automatically remain accurate due to backend auto-refunds. No special frontend retry logic is needed for refund handling.
+- **Timeout / HTTP 5xx:** The provider may have accepted the SMS without returning confirmation. Show the provider diagnostic and do not automatically replay the message.
+- **HTTP 4xx rejection:** These are definitive request rejections (except HTTP 408) and are eligible for an idempotent credit refund.
+- **Credit Balance:** Ambiguous outcomes are not automatically refunded; reconcile them against provider records before retrying or adjusting credits.
 
 ---
 
@@ -63,4 +67,5 @@ If the UI includes a Sender ID selector/dropdown, ensure the default selected va
 
 - [ ] Verify manual SMS composer does not hardcode `sendername: "NOLASMSPro"`.
 - [ ] Confirm subaccount active Sender ID (e.g., `JNKRENTAL`) displays correctly in sender configuration dropdowns.
-- [ ] Test manual send flow to confirm status updates to `SENT` or `FAILED` within 5 seconds under network delays.
+- [ ] Verify request IDs and stage timings in Cloud Logging after a monitored send.
+- [ ] Confirm the GHL balance sync scheduler is installed and Firestore indexes are deployed before relying on eventual balance/alert updates.

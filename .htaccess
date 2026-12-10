@@ -211,6 +211,7 @@
     RewriteRule ^api/check_message_status(\.php)?/?$ /api/messaging/check_message_status.php [NC,L,QSA]
     RewriteRule ^api/check-message-status(\.php)?/?$ /api/messaging/check_message_status.php [NC,L,QSA]
     RewriteRule ^api/retry_sms_queue(\.php)?/?$      /api/messaging/retry_sms_queue.php      [NC,L,QSA]
+    RewriteRule ^api/sync_ghl_balance_queue(\.php)?/?$ /api/messaging/sync_ghl_balance_queue.php [NC,L,QSA]
     # account/
     RewriteRule ^api/account(\.php)?/?$              /api/account/account.php                [NC,L,QSA]
     RewriteRule ^api/account-sender(\.php)?/?$       /api/account/account-sender.php         [NC,L,QSA]

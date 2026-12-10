@@ -188,6 +188,21 @@ function nola_admin_first_error_text(array $data): ?string
 function nola_admin_activity_meta(array $data): array
 {
     if (isset($data['status_group']) || isset($data['error_category']) || isset($data['severity'])) {
+        $storedGroup = strtolower(trim((string)($data['status_group'] ?? '')));
+        $storedError = nola_admin_first_error_text($data);
+        if ($storedGroup === 'pending' && $storedError !== null) {
+            // Older message events may have been classified as ordinary
+            // pending records before provider_error was considered. Reclassify
+            // those rows at read time so historical provider failures appear
+            // in Activity without rewriting the source message documents.
+            return ActivityErrorClassifier::fromStatus(
+                $data['status'] ?? ($data['delivery_status'] ?? null),
+                isset($data['provider']) ? (string)$data['provider'] : null,
+                $storedError,
+                $data['provider_response'] ?? null
+            );
+        }
+
         return array_filter([
             'status_group' => $data['status_group'] ?? null,
             'error_category' => $data['error_category'] ?? null,

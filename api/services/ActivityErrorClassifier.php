@@ -14,7 +14,7 @@ class ActivityErrorClassifier
             return self::payload('successful', null, 'info', false, false, null);
         }
 
-        if (in_array($statusText, ['queued', 'pending', 'sending', 'processing', 'requested', 'provider_pending'], true)) {
+        if (in_array($statusText, ['queued', 'pending', 'sending', 'processing', 'requested', 'provider_pending'], true) && $errorText === '') {
             return self::payload('pending', null, 'info', false, false, null);
         }
 
@@ -37,6 +37,34 @@ class ActivityErrorClassifier
             $errorText = self::stringify($providerResponse['error'] ?? $providerResponse['message'] ?? $providerResponse['description'] ?? null);
         }
         $lower = strtolower($errorText);
+
+        if (str_contains($lower, 'outcome unconfirmed')
+            || str_contains($lower, 'outcome unknown')
+            || str_contains($lower, 'no provider reference')
+            || str_contains($lower, 'delivery cannot be verified')) {
+            return self::payload(
+                'provider_error',
+                'delivery_outcome_unknown',
+                'warning',
+                false,
+                false,
+                'Provider acceptance was not confirmed. Check provider records before retrying.'
+            );
+        }
+
+        if (preg_match('/\bhttp\s+(\d{3})\b/i', $lower, $httpMatch)) {
+            $httpCode = (int)$httpMatch[1];
+            if ($httpCode === 408 || ($httpCode >= 500 && $httpCode < 600)) {
+                return self::payload(
+                    'provider_error',
+                    'delivery_outcome_unknown',
+                    'warning',
+                    false,
+                    false,
+                    'Provider acceptance was not confirmed. Check provider records before retrying.'
+                );
+            }
+        }
 
         if (str_contains($lower, 'timed out') || str_contains($lower, 'timeout')) {
             $category = $provider === 'unisms' ? 'unisms_timeout' : ($provider === 'semaphore' ? 'semaphore_timeout' : 'provider_timeout');

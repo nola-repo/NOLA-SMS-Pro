@@ -51,9 +51,8 @@ interface SmsProviderInterface
 }
 
 /**
- * Base exception for transient provider failures (timeouts, throttling, etc.).
- * Signals to upstream callers (webhooks, workers) that the failure is eligible
- * for automatic retry queueing.
+ * Base exception for provider timeouts and throttling. The reachability flag
+ * tells upstream callers whether replaying a send could duplicate an SMS.
  */
 class SmsProviderTimeoutException extends \RuntimeException
 {
@@ -62,6 +61,7 @@ class SmsProviderTimeoutException extends \RuntimeException
     public string $senderId;
     public string $recipient;
     public ?int $retryAfterSeconds;
+    public bool $requestMayHaveReachedProvider;
 
     public function __construct(
         string $message,
@@ -69,7 +69,8 @@ class SmsProviderTimeoutException extends \RuntimeException
         string $curlError  = '',
         string $senderId   = '',
         string $recipient  = '',
-        ?int $retryAfterSeconds = null
+        ?int $retryAfterSeconds = null,
+        bool $requestMayHaveReachedProvider = false
     ) {
         parent::__construct($message);
         $this->provider   = $provider;
@@ -77,6 +78,7 @@ class SmsProviderTimeoutException extends \RuntimeException
         $this->senderId   = $senderId;
         $this->recipient  = $recipient;
         $this->retryAfterSeconds = $retryAfterSeconds;
+        $this->requestMayHaveReachedProvider = $requestMayHaveReachedProvider;
     }
 }
 
@@ -87,9 +89,10 @@ class SemaphoreTimeoutException extends SmsProviderTimeoutException
         string $curlError  = '',
         string $senderId   = '',
         string $recipient  = '',
-        ?int $retryAfterSeconds = null
+        ?int $retryAfterSeconds = null,
+        bool $requestMayHaveReachedProvider = false
     ) {
-        parent::__construct($message, 'semaphore', $curlError, $senderId, $recipient, $retryAfterSeconds);
+        parent::__construct($message, 'semaphore', $curlError, $senderId, $recipient, $retryAfterSeconds, $requestMayHaveReachedProvider);
     }
 }
 
@@ -112,9 +115,10 @@ class UniSmsTimeoutException extends SmsProviderTimeoutException
         string $message,
         string $curlError  = '',
         string $senderId   = '',
-        string $recipient  = ''
+        string $recipient  = '',
+        bool $requestMayHaveReachedProvider = false
     ) {
-        parent::__construct($message, 'unisms', $curlError, $senderId, $recipient);
+        parent::__construct($message, 'unisms', $curlError, $senderId, $recipient, null, $requestMayHaveReachedProvider);
     }
 }
 

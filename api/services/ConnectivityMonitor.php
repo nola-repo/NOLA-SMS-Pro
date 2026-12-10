@@ -3,15 +3,12 @@
 /**
  * ConnectivityMonitor
  * ====================
- * Automatically runs network diagnostics when an SMS provider fails after
- * all retry attempts are exhausted, or on a scheduled health-check basis.
+ * Runs network diagnostics on a scheduled health-check basis.
  *
- * Results are stored in Firestore → "connectivity_incidents" collection
- * so you have a timestamped history of every network issue.
+ * Scheduled results are stored in Firestore → "connectivity_incidents".
  *
- * Triggered by:
- *   - SemaphoreProvider / UniSmsProvider after final retry failure
- *   - Scheduled health check (e.g. every 30 minutes via cron endpoint)
+ * Provider send failures are logged by the provider adapters. Full network
+ * probes are reserved for the scheduled endpoint so they cannot delay SMS sends.
  */
 class ConnectivityMonitor
 {
@@ -21,7 +18,7 @@ class ConnectivityMonitor
 
     /**
      * Run all diagnostics and save to Firestore.
-     * Called automatically when a provider exhausts all retries.
+     * Called by the scheduled health-check endpoint.
      *
      * @param  string      $triggerProvider  'semaphore' | 'unisms'
      * @param  string      $triggerError     The final error message that caused the trigger

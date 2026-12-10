@@ -1,7 +1,6 @@
 <?php
 
 require_once __DIR__ . '/SmsProviderInterface.php';
-require_once __DIR__ . '/../ConnectivityMonitor.php';
 require_once __DIR__ . '/../TextNormalizer.php';
 
 class SemaphoreProvider implements SmsProviderInterface
@@ -11,22 +10,24 @@ class SemaphoreProvider implements SmsProviderInterface
     private array $config = [];
 
     // Retry configuration (shared by all methods)
-    private const MAX_ATTEMPTS  = 4;    // Semaphore HTTP 500s are transient server overloads — 4 attempts gives more recovery chance
+    private const MAX_ATTEMPTS  = 4;    // Used for safe/idempotent provider operations; ambiguous sends stop after one attempt
     private const BASE_DELAY_MS = 800;  // 800ms base → attempt delays ~800ms, ~1600ms, ~3000ms(capped)
     private const MAX_DELAY_MS  = 3000; // cap at 3 s
 
     /**
-     * Fire-and-forget diagnostics — runs in the same process but after the
-     * exception is thrown, so it never blocks or delays the error response.
-     * Saves an incident report to Firestore → connectivity_incidents.
+     * Keep the send request fast: full connectivity probes run only from the
+     * scheduled health-check endpoint, never inline with a customer SMS send.
      */
-    private static function triggerDiagnostics(string $provider, string $error, string $context): void
+    private static function logDeferredDiagnostic(string $provider, string $error, string $context): void
     {
-        try {
-            ConnectivityMonitor::runAndSave($provider, $error, $context);
-        } catch (\Throwable $e) {
-            error_log('[SemaphoreProvider] ConnectivityMonitor failed: ' . $e->getMessage());
-        }
+        error_log(json_encode([
+            'event' => 'sms_connectivity_probe_deferred',
+            'provider' => $provider,
+            'context' => $context,
+            'request_id' => class_exists('NolaPerformance') ? NolaPerformance::currentRequestId() : null,
+            'error' => substr($error, 0, 300),
+            'probe' => 'scheduled_health_check',
+        ]));
     }
 
     public function __construct(array $config = [])
@@ -39,6 +40,15 @@ class SemaphoreProvider implements SmsProviderInterface
     private function getApiKey(?string $apiKey): string
     {
         return !empty($apiKey) ? $apiKey : $this->defaultApiKey;
+    }
+
+    private function currentRequestId(): ?string
+    {
+        if (class_exists('NolaPerformance') && method_exists('NolaPerformance', 'currentRequestId')) {
+            return NolaPerformance::currentRequestId();
+        }
+        $requestId = $_SERVER['HTTP_X_REQUEST_ID'] ?? null;
+        return is_string($requestId) && $requestId !== '' ? $requestId : null;
     }
 
     private function configuredInt(string $name, int $default, int $min, int $max): int
@@ -92,6 +102,7 @@ class SemaphoreProvider implements SmsProviderInterface
      */
     private function acquirePacingLock(string $apiKey)
     {
+        $lockStartedAt = microtime(true);
         $minIntervalMs = $this->pacingIntervalMs($apiKey);
         if ($minIntervalMs <= 0) {
             return null;
@@ -107,6 +118,7 @@ class SemaphoreProvider implements SmsProviderInterface
 
                 $waitMs = 0;
                 $reservedAtMs = 0.0;
+                $transactionStartedAt = microtime(true);
                 $db->runTransaction(function ($transaction) use ($docRef, $minIntervalMs, &$waitMs, &$reservedAtMs) {
                     $snapshot = $transaction->snapshot($docRef);
                     $nowMs = microtime(true) * 1000;
@@ -139,10 +151,23 @@ class SemaphoreProvider implements SmsProviderInterface
                     usleep($waitMs * 1000);
                 }
 
+                error_log(json_encode([
+                    'event' => 'sms_pacing_lock',
+                    'provider' => 'semaphore',
+                    'request_id' => $this->currentRequestId(),
+                    'lock_type' => 'firestore',
+                    'key_hash' => $hash,
+                    'transaction_ms' => round((microtime(true) - $transactionStartedAt) * 1000, 1),
+                    'wait_ms' => $waitMs,
+                    'total_ms' => round((microtime(true) - $lockStartedAt) * 1000, 1),
+                ]));
                 return 'firestore_locked';
             }
         } catch (\Throwable $e) {
-            error_log('[SemaphoreProvider] Firestore pacing lock failed, falling back to local file lock. Error: ' . $e->getMessage());
+            error_log('[SemaphoreProvider] Firestore pacing lock failed, falling back to local file lock. ' . json_encode([
+                'request_id' => $this->currentRequestId(),
+                'error' => substr($e->getMessage(), 0, 300),
+            ]));
         }
 
         // 2. Fallback to Local File Lock
@@ -217,7 +242,7 @@ class SemaphoreProvider implements SmsProviderInterface
      * @param  int    $connectTimeout  cURL connect timeout in seconds
      * @param  int    $totalTimeout    cURL total timeout in seconds
      * @param  int    $maxAttempts    cURL max retry attempts
-     * @return array{response:string|false, httpCode:int, curlError:string, curlErrNo:int, retryAfterSeconds:?int}
+     * @return array{response:string|false, httpCode:int, curlError:string, curlErrNo:int, uploadedBytes:float, retryAfterSeconds:?int}
      */
     private function curlWithRetry(
         string $url,
@@ -233,6 +258,7 @@ class SemaphoreProvider implements SmsProviderInterface
         $lastHttpCode  = 0;
         $lastCurlError = '';
         $lastErrNo     = 0;
+        $lastUploadBytes = 0.0;
         $lastRetryAfterSeconds = null;
 
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
@@ -287,6 +313,7 @@ class SemaphoreProvider implements SmsProviderInterface
 
             $lastResponse  = curl_exec($ch);
             $lastHttpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $lastUploadBytes = (float)curl_getinfo($ch, CURLINFO_SIZE_UPLOAD);
             $lastCurlError = curl_error($ch);
             $lastErrNo     = curl_errno($ch);
             curl_close($ch);
@@ -296,11 +323,24 @@ class SemaphoreProvider implements SmsProviderInterface
 
             // Success
             if ($lastResponse !== false && $lastHttpCode >= 200 && $lastHttpCode < 300) {
+                error_log(json_encode([
+                    'event' => 'sms_provider_attempt',
+                    'provider' => 'semaphore',
+                    'operation' => $operation,
+                    'request_id' => $this->currentRequestId(),
+                    'attempt_number' => $attempt,
+                    'max_attempts' => $maxAttempts,
+                    'latency_ms' => $latencyMs,
+                    'http_code' => $lastHttpCode,
+                    'curl_errno' => $lastErrNo,
+                    'outcome' => 'accepted',
+                ]));
                 if ($attempt > 1) {
                     error_log(json_encode([
                         'event'          => 'sms_retry_attempt',
                         'provider'       => 'semaphore',
                         'operation'      => $operation,
+                        'request_id'     => $this->currentRequestId(),
                         'attempt_number' => $attempt,
                         'max_attempts'   => $maxAttempts,
                         'latency_ms'     => $latencyMs,
@@ -316,6 +356,38 @@ class SemaphoreProvider implements SmsProviderInterface
             $isHttpTimeout     = ($lastHttpCode === 408);
             $isRateLimit       = ($lastHttpCode === 429);
             $isTransient       = $isConnectionError || $isServerError || $isHttpTimeout || $isRateLimit;
+            // A send POST that reached the provider may have been accepted even
+            // when its response is 408/5xx or the response connection times out.
+            // Retrying such requests inline can duplicate real SMS sends.
+            $ambiguousSendOutcome = $operation === 'message_send' && (
+                $isServerError || $isHttpTimeout || ($isConnectionError && $lastUploadBytes > 0)
+            );
+            $isHardSocketError = $isConnectionError && $latencyMs < 1000 && in_array($lastErrNo, [6, 7, 35], true);
+            $attemptOutcome = $isRateLimit
+                ? 'rate_limited'
+                : ($ambiguousSendOutcome
+                    ? 'ambiguous_no_retry'
+                    : ($isHardSocketError && $attempt >= 2
+                    ? 'fail_fast_aborted'
+                    : (($isTransient && $attempt < $maxAttempts) ? 'retrying' : 'final_failure')));
+            error_log(json_encode([
+                'event' => 'sms_provider_attempt',
+                'provider' => 'semaphore',
+                'operation' => $operation,
+                'request_id' => $this->currentRequestId(),
+                'attempt_number' => $attempt,
+                'max_attempts' => $maxAttempts,
+                'latency_ms' => $latencyMs,
+                'http_code' => $lastHttpCode > 0 ? $lastHttpCode : null,
+                'curl_errno' => $lastErrNo,
+                'uploaded_bytes' => (int)$lastUploadBytes,
+                'curl_error' => $lastCurlError !== '' ? substr($lastCurlError, 0, 200) : null,
+                'outcome' => $attemptOutcome,
+            ]));
+
+            if ($ambiguousSendOutcome) {
+                break;
+            }
 
             // A 429 is an explicit instruction to slow down. Do not amplify it
             // with sub-second inline retries; callers can defer or surface it.
@@ -324,6 +396,7 @@ class SemaphoreProvider implements SmsProviderInterface
                     'event'                => 'sms_rate_limit_deferred',
                     'provider'             => 'semaphore',
                     'operation'            => $operation,
+                    'request_id'           => $this->currentRequestId(),
                     'attempt_number'       => $attempt,
                     'max_attempts'         => $maxAttempts,
                     'latency_ms'           => $latencyMs,
@@ -335,12 +408,12 @@ class SemaphoreProvider implements SmsProviderInterface
             }
 
             // Fail-Fast check: Hard socket errors (DNS fail, connection refused <1s) should stop early
-            $isHardSocketError = $isConnectionError && $latencyMs < 1000 && in_array($lastErrNo, [6, 7, 35], true);
             if ($isHardSocketError && $attempt >= 2) {
                 error_log(json_encode([
                     'event'          => 'sms_retry_attempt',
                     'provider'       => 'semaphore',
                     'operation'      => $operation,
+                    'request_id'     => $this->currentRequestId(),
                     'attempt_number' => $attempt,
                     'max_attempts'   => $maxAttempts,
                     'latency_ms'     => $latencyMs,
@@ -358,6 +431,8 @@ class SemaphoreProvider implements SmsProviderInterface
                 error_log(json_encode([
                     'event'          => 'sms_retry_attempt',
                     'provider'       => 'semaphore',
+                    'operation'      => $operation,
+                    'request_id'     => $this->currentRequestId(),
                     'attempt_number' => $attempt,
                     'max_attempts'   => $maxAttempts,
                     'latency_ms'     => $latencyMs,
@@ -381,6 +456,7 @@ class SemaphoreProvider implements SmsProviderInterface
             'httpCode'   => $lastHttpCode,
             'curlError'  => $lastCurlError,
             'curlErrNo'  => $lastErrNo,
+            'uploadedBytes' => $lastUploadBytes,
             'retryAfterSeconds' => $lastRetryAfterSeconds,
         ];
     }
@@ -421,8 +497,8 @@ class SemaphoreProvider implements SmsProviderInterface
         }
 
         if ($result['response'] === false) {
-            // Final failure after all retries — auto-run diagnostics in background
-            self::triggerDiagnostics('semaphore', 'cURL error: ' . $result['curlError'], 'send');
+            // Record the failure, but leave full network probes to the scheduled check.
+            self::logDeferredDiagnostic('semaphore', 'cURL error: ' . $result['curlError'], 'send');
 
             $curlErr = $result['curlError'];
             $isTimeout = (
@@ -438,7 +514,9 @@ class SemaphoreProvider implements SmsProviderInterface
                     "Semaphore cURL error: " . $curlErr,
                     $curlErr,
                     $senderId,
-                    $numbers[0] ?? ''
+                    $numbers[0] ?? '',
+                    null,
+                    (float)($result['uploadedBytes'] ?? 0) > 0
                 );
             }
 
@@ -460,20 +538,44 @@ class SemaphoreProvider implements SmsProviderInterface
             );
         }
 
-        if ($httpCode === 408 || ($httpCode >= 500 && $httpCode < 600)) {
+        if ($httpCode === 408) {
             $msg = $decoded['message'] ?? $decoded['error'] ?? 'Semaphore HTTP ' . $httpCode;
             throw new SemaphoreTimeoutException(
-                'Semaphore server error/timeout (' . $msg . ')',
+                'Semaphore request timed out (HTTP 408: ' . $msg . ')',
                 $msg,
                 $senderId,
                 $numbers[0] ?? '',
-                $result['retryAfterSeconds'] ?? null
+                $result['retryAfterSeconds'] ?? null,
+                true
             );
         }
 
-        if ($httpCode < 200 || $httpCode >= 300 || !is_array($decoded)) {
+        if ($httpCode >= 500 && $httpCode < 600) {
+            $msg = $decoded['message'] ?? $decoded['error'] ?? 'provider server error';
+            throw new SemaphoreTimeoutException(
+                'Semaphore returned HTTP ' . $httpCode . ' (provider server error): ' . $msg,
+                $msg,
+                $senderId,
+                $numbers[0] ?? '',
+                $result['retryAfterSeconds'] ?? null,
+                true
+            );
+        }
+
+        if ($httpCode >= 200 && $httpCode < 300 && !is_array($decoded)) {
+            throw new SemaphoreTimeoutException(
+                'Semaphore accepted the request but returned an unreadable response; provider outcome is unconfirmed.',
+                'HTTP ' . $httpCode . ' response was not valid JSON',
+                $senderId,
+                $numbers[0] ?? '',
+                null,
+                true
+            );
+        }
+
+        if ($httpCode < 200 || $httpCode >= 300) {
             $msg = $decoded['message'] ?? $decoded['error'] ?? 'Semaphore HTTP ' . $httpCode;
-            throw new \Exception("Semaphore send failed: " . $msg);
+            throw new \Exception("Semaphore request rejected (HTTP {$httpCode}): " . $msg);
         }
 
         // Return standardized list
@@ -504,7 +606,14 @@ class SemaphoreProvider implements SmsProviderInterface
         }
 
         if (empty($results)) {
-            throw new \Exception("Semaphore response missing message_id");
+            throw new SemaphoreTimeoutException(
+                'Semaphore accepted the request but returned no provider message ID; provider outcome is unconfirmed.',
+                'HTTP ' . $httpCode . ' response missing message_id',
+                $senderId,
+                $numbers[0] ?? '',
+                null,
+                true
+            );
         }
 
         return $results;

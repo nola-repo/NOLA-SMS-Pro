@@ -20,6 +20,42 @@ require __DIR__ . '/../webhook/firestore_client.php';
 require __DIR__ . '/../auth_helpers.php';
 require __DIR__ . '/../webhook/config.php';
 require_once __DIR__ . '/../services/SenderResolver.php';
+require_once __DIR__ . '/../services/ActivityErrorClassifier.php';
+
+function nola_check_status_mark_outcome_unknown($db, string $messageId, array $data, string $reason): void
+{
+    $activityMeta = ActivityErrorClassifier::fromStatus(
+        'Pending',
+        isset($data['provider']) ? (string)$data['provider'] : null,
+        $reason,
+        $data['provider_response'] ?? null
+    );
+    $nowTs = new \Google\Cloud\Timestamp(new \DateTime());
+    $updates = [
+        ['path' => 'status', 'value' => 'Pending'],
+        ['path' => 'delivery_outcome', 'value' => 'unknown'],
+        ['path' => 'retry_status', 'value' => 'outcome_unknown'],
+        ['path' => 'provider_error', 'value' => $data['provider_error'] ?? $reason],
+        ['path' => 'updated_at', 'value' => $nowTs],
+    ];
+    foreach (['status_group', 'error_category', 'severity', 'is_platform_error', 'is_retryable', 'failure_summary'] as $field) {
+        if (array_key_exists($field, $activityMeta)) {
+            $updates[] = ['path' => $field, 'value' => $activityMeta[$field]];
+        }
+    }
+
+    foreach (['messages', 'sms_logs'] as $collection) {
+        try {
+            $db->collection($collection)->document($messageId)->update($updates);
+        } catch (\Throwable $e) {
+            error_log('[check_message_status] Could not mark provider-reference-less message unconfirmed: ' . json_encode([
+                'message_id' => $messageId,
+                'collection' => $collection,
+                'error' => substr($e->getMessage(), 0, 250),
+            ]));
+        }
+    }
+}
 
 validate_api_request();
 
@@ -66,6 +102,8 @@ foreach ($messageIds as $messageId) {
     $providerName = 'semaphore';
     $isSystem = false;
     $data = [];
+    $storedStatus = 'Sending';
+    $providerMessageId = '';
     try {
         $doc = $db->collection('messages')->document($messageId)->snapshot();
         if ($doc->exists()) {
@@ -73,6 +111,18 @@ foreach ($messageIds as $messageId) {
             $storedStatus = $mapStatus($data['status'] ?? null);
             $providerName = $data['provider'] ?? 'semaphore';
             $isSystem = !empty($data['is_system']);
+            $providerMessageId = trim((string)($data['provider_message_id'] ?? $data['provider_reference_id'] ?? ''));
+
+            if (($data['delivery_outcome'] ?? null) === 'unknown'
+                || ($data['retry_status'] ?? null) === 'outcome_unknown') {
+                $results[] = [
+                    'message_id' => $messageId,
+                    'status' => $storedStatus,
+                    'delivery_outcome' => 'unknown',
+                    'source' => 'provider_outcome_unknown',
+                ];
+                continue;
+            }
 
             // If already in a terminal state, return from Firestore (no API call needed)
             if (in_array($storedStatus, ['Sent', 'Failed'])) {
@@ -88,6 +138,20 @@ foreach ($messageIds as $messageId) {
         // Fall through
     }
 
+    if ($providerMessageId === '') {
+        $reason = 'Provider outcome unconfirmed: no provider reference was stored, so delivery cannot be verified. Check provider records before retrying.';
+        if ($data !== []) {
+            nola_check_status_mark_outcome_unknown($db, $messageId, $data, $reason);
+        }
+        $results[] = [
+            'message_id' => $messageId,
+            'status' => $storedStatus,
+            'delivery_outcome' => $data !== [] ? 'unknown' : null,
+            'source' => 'provider_reference_missing',
+        ];
+        continue;
+    }
+
     // 2. Resolve provider and check status
     $providerInstance = $gateway->getProviderInstance($providerName);
     $resolvedKey = $locId
@@ -95,8 +159,6 @@ foreach ($messageIds as $messageId) {
         : ['api_key' => $providerName === 'semaphore' ? $systemApiKey : null, 'source' => $providerName === 'semaphore' ? 'config.SEMAPHORE_API_KEY' : 'admin_config.unisms_api_key'];
     $activeApiKey = $resolvedKey['api_key'];
     $apiKeySource = $resolvedKey['source'];
-    $providerMessageId = (string)($data['provider_message_id'] ?? ($data['provider_reference_id'] ?? $messageId));
-
     $status = 'Sending';
     try {
         $statusRes = $providerInstance->checkStatus($providerMessageId, $activeApiKey);

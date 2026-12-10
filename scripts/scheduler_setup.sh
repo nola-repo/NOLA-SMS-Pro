@@ -4,6 +4,7 @@ set -euo pipefail
 # Cloud Scheduler: backend maintenance workers.
 # Creates or updates:
 #   - SMS retry worker every 5 minutes
+#   - Central GHL balance sync worker every minute
 #   - Provider balance refresh every 15 minutes
 #
 # Prerequisites:
@@ -21,6 +22,7 @@ PROJECT_ID=$(gcloud config get-value project)
 REGION="asia-southeast1"
 SERVICE_NAME="sms-api"
 RETRY_JOB_NAME="sms-retry-queue-worker"
+GHL_BALANCE_SYNC_JOB_NAME="ghl-balance-sync-worker"
 BALANCE_JOB_NAME="provider-balance-refresh"
 
 if [ -z "${PROJECT_ID}" ]; then
@@ -39,6 +41,7 @@ SERVICE_URL=$(gcloud run services describe "$SERVICE_NAME" \
     --format="value(status.url)")
 
 RETRY_TARGET_URL="${SERVICE_URL}/api/retry_sms_queue.php"
+GHL_BALANCE_SYNC_TARGET_URL="${SERVICE_URL}/api/sync_ghl_balance_queue.php"
 BALANCE_TARGET_URL="${SERVICE_URL}/api/admin/provider-balance-refresh-cron"
 
 upsert_http_job() {
@@ -70,4 +73,5 @@ upsert_http_job() {
 }
 
 upsert_http_job "$RETRY_JOB_NAME" "*/5 * * * *" "$RETRY_TARGET_URL" "SMS Retry Queue Worker - re-sends timed-out messages"
+upsert_http_job "$GHL_BALANCE_SYNC_JOB_NAME" "* * * * *" "$GHL_BALANCE_SYNC_TARGET_URL" "GHL Balance Sync Worker - asynchronously syncs account balances"
 upsert_http_job "$BALANCE_JOB_NAME" "*/15 * * * *" "$BALANCE_TARGET_URL" "Provider balance refresh - updates admin dashboard summary outside page loads"

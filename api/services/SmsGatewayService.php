@@ -273,6 +273,11 @@ class SmsGatewayService
             ];
         } catch (\Throwable $e) {
             $this->recordProviderMetric('semaphore', true);
+            if ($e instanceof SmsProviderTimeoutException && $e->requestMayHaveReachedProvider) {
+                // A second-provider POST could duplicate an SMS accepted by
+                // Semaphore whose response was lost or failed with HTTP 5xx.
+                throw $e;
+            }
             $errMessage = $e->getMessage();
             $isTransientProviderError = (
                 strpos(strtolower($errMessage), 'timeout') !== false ||

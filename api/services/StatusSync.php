@@ -59,6 +59,13 @@ class StatusSync
 
                 if (!$messageId) continue;
 
+                // An ambiguous send has no provider reference to poll. Keep it
+                // visible as unconfirmed until an operator reconciles it.
+                if (($data['delivery_outcome'] ?? null) === 'unknown'
+                    || ($data['retry_status'] ?? null) === 'outcome_unknown') {
+                    continue;
+                }
+
                 // ── Skip GHL Provider Messages ─────────────────────────────
                 // Messages from ghl_provider.php (source='ghl_provider') have the GHL
                 // message ID stored AS the message_id — NOT a Semaphore ID.
@@ -89,7 +96,12 @@ class StatusSync
                     continue;
                 }
                 $providerName = $data['provider'] ?? 'semaphore';
-                $providerMessageId = self::providerMessageId($data, $messageId);
+                $providerMessageId = self::providerMessageId($data);
+                if ($providerMessageId === '') {
+                    self::markOutcomeUnknown($db, $doc, $messageId, $data);
+                    $updatedCount++;
+                    continue;
+                }
                 $activeApiKey = $systemApiKey;
                 $isSystem = !empty($data['is_system']);
                 if ($locId && !$isSystem) {
@@ -244,7 +256,14 @@ class StatusSync
         // 5. Select the correct API key
         $locId = $data['location_id'] ?? '';
         $providerName = $data['provider'] ?? 'semaphore';
-        $providerMessageId = self::providerMessageId($data, (string)$messageId);
+        $providerMessageId = self::providerMessageId($data);
+        if ($providerMessageId === '') {
+            error_log('[StatusSync] Inline provider poll skipped: message has no provider reference. ' . json_encode([
+                'message_id' => (string)$messageId,
+                'location_hash' => $locId ? substr(hash('sha256', (string)$locId), 0, 16) : null,
+            ]));
+            return;
+        }
         $activeApiKey = $systemApiKey;
         $isSystem = !empty($data['is_system']);
         require_once __DIR__ . '/SenderResolver.php';
@@ -319,9 +338,43 @@ class StatusSync
         }
     }
 
-    private static function providerMessageId(array $data, string $messageId): string
+    private static function providerMessageId(array $data): string
     {
-        return (string)($data['provider_message_id'] ?? ($data['provider_reference_id'] ?? $messageId));
+        return trim((string)($data['provider_message_id'] ?? $data['provider_reference_id'] ?? ''));
+    }
+
+    private static function markOutcomeUnknown($db, $smsLogSnapshot, string $messageId, array $data): void
+    {
+        $reason = 'Provider outcome unconfirmed: no provider reference was stored, so delivery cannot be verified. Check provider records before retrying.';
+        $activityMeta = \ActivityErrorClassifier::fromStatus(
+            'Pending',
+            isset($data['provider']) ? (string)$data['provider'] : null,
+            $reason,
+            $data['provider_response'] ?? null
+        );
+        $nowTs = new \Google\Cloud\Timestamp(new \DateTime());
+        $updates = [
+            ['path' => 'status', 'value' => 'Pending'],
+            ['path' => 'delivery_outcome', 'value' => 'unknown'],
+            ['path' => 'retry_status', 'value' => 'outcome_unknown'],
+            ['path' => 'provider_error', 'value' => $data['provider_error'] ?? $reason],
+            ['path' => 'updated_at', 'value' => $nowTs],
+        ];
+        foreach (['status_group', 'error_category', 'severity', 'is_platform_error', 'is_retryable', 'failure_summary'] as $field) {
+            if (array_key_exists($field, $activityMeta)) {
+                $updates[] = ['path' => $field, 'value' => $activityMeta[$field]];
+            }
+        }
+
+        try {
+            $smsLogSnapshot->reference()->update($updates);
+            $db->collection('messages')->document($messageId)->update($updates);
+        } catch (\Throwable $e) {
+            error_log('[StatusSync] Failed to mark missing provider reference as unconfirmed: ' . json_encode([
+                'message_id' => $messageId,
+                'error' => substr($e->getMessage(), 0, 250),
+            ]));
+        }
     }
 
     private static function statusApiKeyCacheKey(string $locationId, string $providerName, array $data, bool $isSystem): string

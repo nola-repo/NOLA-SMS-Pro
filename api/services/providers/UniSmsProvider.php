@@ -1,7 +1,6 @@
 <?php
 
 require_once __DIR__ . '/SmsProviderInterface.php';
-require_once __DIR__ . '/../ConnectivityMonitor.php';
 require_once __DIR__ . '/../TextNormalizer.php';
 
 class UniSmsProvider implements SmsProviderInterface
@@ -11,22 +10,26 @@ class UniSmsProvider implements SmsProviderInterface
     private $endpoint;
     private $timeoutSeconds;
 
-    // Retry configuration
+    // Retry configuration for safe connection failures and idempotent operations.
+    // Ambiguous SMS POSTs are never replayed automatically.
     private const MAX_ATTEMPTS    = 3;
     private const BASE_DELAY_MS   = 500;  // 500 ms after attempt 1
     private const MAX_DELAY_MS    = 3000; // cap at 3 s
 
     /**
-     * Fire-and-forget diagnostics — saves an incident to Firestore when
-     * all retry attempts are exhausted on a provider call.
+     * Keep the send request fast: full connectivity probes run only from the
+     * scheduled health-check endpoint, never inline with a customer SMS send.
      */
-    private static function triggerDiagnostics(string $provider, string $error, string $context): void
+    private static function logDeferredDiagnostic(string $provider, string $error, string $context): void
     {
-        try {
-            ConnectivityMonitor::runAndSave($provider, $error, $context);
-        } catch (\Throwable $e) {
-            error_log('[UniSmsProvider] ConnectivityMonitor failed: ' . $e->getMessage());
-        }
+        error_log(json_encode([
+            'event' => 'sms_connectivity_probe_deferred',
+            'provider' => $provider,
+            'context' => $context,
+            'request_id' => class_exists('NolaPerformance') ? NolaPerformance::currentRequestId() : null,
+            'error' => substr($error, 0, 300),
+            'probe' => 'scheduled_health_check',
+        ]));
     }
 
     public function __construct(array $config = [])
@@ -44,6 +47,15 @@ class UniSmsProvider implements SmsProviderInterface
             throw new \Exception('UniSMS API key is not configured');
         }
         return $resolved;
+    }
+
+    private function currentRequestId(): ?string
+    {
+        if (class_exists('NolaPerformance') && method_exists('NolaPerformance', 'currentRequestId')) {
+            return NolaPerformance::currentRequestId();
+        }
+        $requestId = $_SERVER['HTTP_X_REQUEST_ID'] ?? null;
+        return is_string($requestId) && $requestId !== '' ? $requestId : null;
     }
 
     public static function containsLink(string $text): bool
@@ -94,8 +106,8 @@ class UniSmsProvider implements SmsProviderInterface
     }
 
     /**
-     * Execute a cURL request to the UniSMS API with automatic retry on
-     * transient failures (connection errors and HTTP 5xx responses).
+     * Execute a cURL request to the UniSMS API. Safe connection failures and
+     * idempotent reads may retry; ambiguous SMS POST outcomes do not.
      *
      * @param  string      $path    API path, e.g. 'sms' or 'account'
      * @param  string      $method  'GET' or 'POST'
@@ -124,6 +136,7 @@ class UniSmsProvider implements SmsProviderInterface
         $lastHttpCode  = 0;
         $lastResponse  = false;
         $lastErrNo     = 0;
+        $lastUploadBytes = 0.0;
         $effectiveTimeout = $timeoutOverride !== null ? max(1, $timeoutOverride) : min(7, max(1, $this->timeoutSeconds));
 
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
@@ -158,18 +171,36 @@ class UniSmsProvider implements SmsProviderInterface
 
             $lastResponse  = curl_exec($ch);
             $lastHttpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $lastUploadBytes = (float)curl_getinfo($ch, CURLINFO_SIZE_UPLOAD);
             $lastCurlError = curl_error($ch);
             $lastErrNo     = curl_errno($ch);
             curl_close($ch);
 
             $latencyMs = round((microtime(true) - $startTime) * 1000, 1);
+            $operation = $method === 'POST' && trim($path, '/') === 'sms'
+                ? 'message_send'
+                : (str_starts_with(trim($path, '/'), 'sms/') ? 'message_status' : 'api_request');
 
             // --- Success ---
             if ($lastResponse !== false && $lastHttpCode >= 200 && $lastHttpCode < 300) {
+                error_log(json_encode([
+                    'event' => 'sms_provider_attempt',
+                    'provider' => 'unisms',
+                    'operation' => $operation,
+                    'request_id' => $this->currentRequestId(),
+                    'attempt_number' => $attempt,
+                    'max_attempts' => $maxAttempts,
+                    'latency_ms' => $latencyMs,
+                    'http_code' => $lastHttpCode,
+                    'curl_errno' => $lastErrNo,
+                    'outcome' => 'accepted',
+                ]));
                 if ($attempt > 1) {
                     error_log(json_encode([
                         'event'          => 'sms_retry_attempt',
                         'provider'       => 'unisms',
+                        'operation'      => $operation,
+                        'request_id'     => $this->currentRequestId(),
                         'attempt_number' => $attempt,
                         'max_attempts'   => $maxAttempts,
                         'latency_ms'     => $latencyMs,
@@ -185,13 +216,46 @@ class UniSmsProvider implements SmsProviderInterface
             $isHttpTimeout     = ($lastHttpCode === 408);
             $isRateLimit       = ($lastHttpCode === 429);
             $isTransient       = $isConnectionError || $isServerError || $isHttpTimeout || $isRateLimit;
+            // Never replay a send POST after bytes may have reached UniSMS.
+            // The provider may have accepted the SMS even if its response was
+            // lost or it returned a transient server error.
+            $ambiguousSendOutcome = $operation === 'message_send' && (
+                $isServerError || $isHttpTimeout || ($isConnectionError && $lastUploadBytes > 0)
+            );
+            $isHardSocketError = $isConnectionError && $latencyMs < 1000 && in_array($lastErrNo, [6, 7, 35], true);
+            $attemptOutcome = $isRateLimit
+                ? 'rate_limited'
+                : ($ambiguousSendOutcome
+                    ? 'ambiguous_no_retry'
+                    : ($isHardSocketError && $attempt >= 2
+                    ? 'fail_fast_aborted'
+                    : (($isTransient && $attempt < $maxAttempts) ? 'retrying' : 'final_failure')));
+            error_log(json_encode([
+                'event' => 'sms_provider_attempt',
+                'provider' => 'unisms',
+                'operation' => $operation,
+                'request_id' => $this->currentRequestId(),
+                'attempt_number' => $attempt,
+                'max_attempts' => $maxAttempts,
+                'latency_ms' => $latencyMs,
+                'http_code' => $lastHttpCode > 0 ? $lastHttpCode : null,
+                'curl_errno' => $lastErrNo,
+                'uploaded_bytes' => (int)$lastUploadBytes,
+                'curl_error' => $lastCurlError !== '' ? substr($lastCurlError, 0, 200) : null,
+                'outcome' => $attemptOutcome,
+            ]));
+
+            if ($ambiguousSendOutcome) {
+                break;
+            }
 
             // Fail-Fast check for hard socket errors
-            $isHardSocketError = $isConnectionError && $latencyMs < 1000 && in_array($lastErrNo, [6, 7, 35], true);
             if ($isHardSocketError && $attempt >= 2) {
                 error_log(json_encode([
                     'event'          => 'sms_retry_attempt',
                     'provider'       => 'unisms',
+                    'operation'      => $operation,
+                    'request_id'     => $this->currentRequestId(),
                     'attempt_number' => $attempt,
                     'max_attempts'   => $maxAttempts,
                     'latency_ms'     => $latencyMs,
@@ -236,8 +300,8 @@ class UniSmsProvider implements SmsProviderInterface
         }
 
         if ($lastResponse === false) {
-            // Final failure after all retries — auto-run diagnostics
-            self::triggerDiagnostics('unisms', 'cURL error: ' . $lastCurlError, 'send');
+            // Record the failure, but leave full network probes to the scheduled check.
+            self::logDeferredDiagnostic('unisms', 'cURL error: ' . $lastCurlError, 'send');
 
             $isTimeout = (
                 stripos($lastCurlError, 'timed out') !== false ||
@@ -253,7 +317,8 @@ class UniSmsProvider implements SmsProviderInterface
                     "UniSMS cURL error: " . $lastCurlError,
                     $lastCurlError,
                     (string)$senderId,
-                    (string)$recipient
+                    (string)$recipient,
+                    $lastUploadBytes > 0
                 );
             }
 
@@ -267,7 +332,8 @@ class UniSmsProvider implements SmsProviderInterface
                 'UniSMS send timed out (HTTP 408)',
                 'HTTP 408',
                 (string)$senderId,
-                (string)$recipient
+                (string)$recipient,
+                true
             );
         }
 
@@ -301,7 +367,9 @@ class UniSmsProvider implements SmsProviderInterface
             'sender_id' => !empty($senderId) ? $senderId : $this->defaultSenderId,
         ];
 
-        $res = $this->executeRequest('sms', 'POST', $payload, $resolvedKey);
+        // A rate-limited send is a definitive rejection. Do not sleep inside
+        // the interactive request; return the 429 so the UI can report it.
+        $res = $this->executeRequest('sms', 'POST', $payload, $resolvedKey, self::MAX_ATTEMPTS, null, false);
 
         if ($res['code'] < 200 || $res['code'] >= 300) {
             $msg = $res['body']['message'] ?? $res['body']['error'] ?? 'UniSMS HTTP ' . $res['code'];
@@ -317,7 +385,13 @@ class UniSmsProvider implements SmsProviderInterface
         $body  = $this->messageBody($res['body']);
         $refId = $body['reference_id'] ?? $body['id'] ?? null;
         if (!$refId) {
-            throw new \Exception("UniSMS response missing reference_id");
+            throw new UniSmsTimeoutException(
+                'UniSMS accepted the request but returned no provider reference ID; provider outcome is unconfirmed.',
+                'HTTP ' . $res['code'] . ' response missing reference_id',
+                (string)($payload['sender_id'] ?? ''),
+                $number,
+                true
+            );
         }
 
         return [

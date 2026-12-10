@@ -998,14 +998,6 @@ if ($isSystemNotification) {
         }
         $billingCharged = true;
 
-        // ── Low Balance Trigger Coverage (ghl_provider paid deduction check) ────
-        try {
-            require_once __DIR__ . '/../services/NotificationService.php';
-            $newBalance = $creditManager->get_balance($account_id);
-            NotificationService::checkLowBalance($db, $locationId, $newBalance);
-        } catch (\Throwable $e) {
-            error_log('[LowBalanceAlert][ghl_provider] ' . $e->getMessage());
-        }
     } catch (\Exception $e) {
         // We already sent 200 to GHL, so we can't change the HTTP response.
         // Log the billing failure so it can be investigated / manually refunded.
@@ -1021,6 +1013,8 @@ $gatewayResults = [];
 $gatewayAccepted = false;
 $smsStatus = 502;
 $gateway_error = 'Unknown gateway error';
+$providerHttpStatus = null;
+$providerOutcomeAmbiguous = false;
 
 // Micro-pacing jitter (50ms - 150ms) to smooth out simultaneous sign-up webhook bursts
 usleep(random_int(50000, 150000));
@@ -1035,6 +1029,9 @@ try {
     $gatewayResults = $res['results'];
 
     $gatewaySummary = ProviderResultService::summarizeGatewayResults($gatewayResults);
+    $providerHttpStatus = $gatewaySummary['provider_http_status'];
+    $providerOutcomeAmbiguous = $providerHttpStatus === 408
+        || ($providerHttpStatus !== null && $providerHttpStatus >= 500 && $providerHttpStatus < 600);
     $firstRes = $gatewayResults[0] ?? [];
     if (!empty($firstRes['message_id']) && !ProviderResultService::isFailedStatus($firstRes['status'] ?? null)) {
         $gatewayAccepted = true;
@@ -1045,28 +1042,30 @@ try {
         $smsStatus = $gatewaySummary['http_status'];
     }
 } catch (SmsProviderTimeoutException $e) {
-    // ── Retryable provider failure — queue for background retry ─────────────
-    // GHL already got HTTP 200. Do NOT refund credits yet.
-    // Mark message as Pending and write to sms_retry_queue so the retry worker
-    // picks it up in the next 5-minute window.
+    // GHL already got HTTP 200. Retry only if the provider request is known
+    // not to have reached the provider; otherwise it may duplicate a delivered SMS.
     $gateway_error   = $e->getMessage();
     $chosenProvider  = $e->provider ?: 'semaphore';
     $gatewayAccepted = false;
-    $smsStatus       = 202;
+    $providerOutcomeAmbiguous = $e->requestMayHaveReachedProvider;
+    $exceptionSummary = ProviderResultService::summarizeGatewayException($e);
+    $providerHttpStatus = $exceptionSummary['provider_http_status'];
+    $smsStatus = $exceptionSummary['http_status'];
 
-    error_log('[ghl_provider][TIMEOUT_QUEUED_FOR_RETRY] ' . json_encode([
+    error_log('[ghl_provider][PROVIDER_TIMEOUT] ' . json_encode([
         'req_id'     => $providerReqId,
         'locationId' => $locationId,
         'messageId'  => $messageId,
-        'phone'      => $normalizedPhone,
         'sender'     => $sender,
         'provider'   => $chosenProvider,
-        'curl_error' => $e->curlError,
+        'request_may_have_reached_provider' => $providerOutcomeAmbiguous,
+        'error' => substr($e->getMessage(), 0, 300),
         'retry_after_seconds' => $e->retryAfterSeconds,
         'is_system_notification' => $isSystemNotification,
         'sender_source' => $senderResolution['sender_source'] ?? null,
     ]));
 
+    if (!$providerOutcomeAmbiguous) {
     $retryQueued = false;
     $retryDocId = 'retry_' . substr(hash('sha256', $localProviderMessageId), 0, 24);
     // Secondary content-hash dedup key: catches manual user retries from GHL conversation tab.
@@ -1263,12 +1262,23 @@ try {
     if ($retryQueued) {
         exit; // Background worker handles the rest
     }
+    }
 
-    $gatewaySummary = ['errors' => [$gateway_error], 'http_status' => 503];
+    if ($providerOutcomeAmbiguous) {
+        $gateway_error = 'Provider outcome is unconfirmed; automatic retry was stopped to prevent a duplicate SMS. ' . $gateway_error;
+        error_log('[ghl_provider][AMBIGUOUS_SEND_NO_RETRY] ' . json_encode([
+            'req_id' => $providerReqId,
+            'location_hash' => substr(hash('sha256', $locationId), 0, 16),
+            'provider' => $chosenProvider,
+            'provider_http_status' => $providerHttpStatus,
+        ]));
+    }
+    $gatewaySummary = ['errors' => [$gateway_error], 'provider_http_status' => $providerHttpStatus, 'http_status' => $smsStatus];
     $firstRes = [];
 } catch (\Throwable $e) {
     $gatewaySummary = ProviderResultService::summarizeGatewayException($e);
     $smsStatus = $gatewaySummary['http_status'];
+    $providerHttpStatus = $gatewaySummary['provider_http_status'];
     $gateway_error = $e->getMessage();
     error_log("[ghl_provider] Gateway send failed: " . $gateway_error);
 }
@@ -1287,70 +1297,78 @@ error_log('[ghl_provider][GATEWAY_RESULT] ' . json_encode([
 ]));
 
 if (!$gatewayAccepted) {
-    // GHL already got HTTP 200 (early flush above). We cannot change the HTTP
-    // status, but we refund credits and log the failure for investigation.
+    // GHL already got HTTP 200 (early flush above). Refund only a confirmed
+    // provider request rejection; ambiguous outcomes remain charged pending review.
     error_log('[ghl_provider][PROVIDER_FAILED_POST_FLUSH] ' . ucfirst($chosenProvider) . ' rejected msg for loc=' . $locationId . ' msgId=' . $messageId . ' status=' . $smsStatus);
+
+    $providerOutcomeAmbiguous = $providerOutcomeAmbiguous
+        || $providerHttpStatus === 408
+        || ($providerHttpStatus !== null && $providerHttpStatus >= 500 && $providerHttpStatus < 600);
+    $isExplicitProviderRejection = $providerHttpStatus !== null
+        && $providerHttpStatus >= 400
+        && $providerHttpStatus < 500
+        && $providerHttpStatus !== 408;
 
     if (!$billingCharged) {
         error_log('[ghl_provider][PROVIDER_FAILED_POST_FLUSH] No billing charge recorded; skipping refund for msgId=' . $messageId);
-    } elseif ($usingFreeCredits) {
+    } elseif ($isExplicitProviderRejection && $billingReferenceId !== null) {
         try {
-            $intRef->set([
-                'free_usage_count' => \Google\Cloud\Firestore\FieldValue::increment(-$required_credits),
-                'updated_at'       => new \Google\Cloud\Core\Timestamp(new \DateTime()),
-            ], ['merge' => true]);
-
-            if (!empty($messageId)) {
-                $trialTxDocs = $db->collection('credit_transactions')
-                    ->where('account_id', '=', CreditManager::integration_doc_id_for_location($locationId))
-                    ->where('reference_id', '=', $billingReferenceId)
-                    ->documents();
-                foreach ($trialTxDocs as $trialTxDoc) {
-                    if ($trialTxDoc->exists()) {
-                        $trialTxDoc->reference()->delete();
-                    }
-                }
-            }
-        } catch (\Throwable $e) {
-            error_log('[ghl_provider] Trial rollback failed: ' . $e->getMessage());
-        }
-    } else {
-        try {
-            $creditManager->add_credits(
-                $account_id,
-                $required_credits,
-                $billingReferenceId,
-                'Refund — SMS failed to send (' . ucfirst($chosenProvider) . ' rejected)',
-                'refund'
-            );
-            if ($billingMasterLock && $billingAgencyId !== '') {
-                $creditManager->add_credits(
-                    $billingAgencyId,
-                    $required_credits,
-                    $billingReferenceId . '_agency',
-                    'Agency refund - SMS failed to send (' . ucfirst($chosenProvider) . ' rejected)',
-                    'refund',
-                    'agency'
+            if ($usingFreeCredits) {
+                $refundResult = $creditManager->refundTrialUsageOnProviderRejection(
+                    (string)$locationId,
+                    (int)$required_credits,
+                    (string)$billingReferenceId
+                );
+            } else {
+                $refundResult = $creditManager->refundProviderRequestRejection(
+                    (string)$account_id,
+                    (int)$required_credits,
+                    (string)$billingReferenceId,
+                    $billingAgencyId ?: null,
+                    (bool)$billingMasterLock
                 );
             }
+            error_log('[ghl_provider][PROVIDER_REJECTION_REFUND] ' . json_encode([
+                'req_id' => $providerReqId,
+                'location_hash' => substr(hash('sha256', $locationId), 0, 16),
+                'provider_http_status' => $providerHttpStatus,
+                'refunded' => $refundResult['refunded'] ?? false,
+                'amount' => $refundResult['amount'] ?? 0,
+                'reason' => $refundResult['reason'] ?? null,
+            ]));
         } catch (\Throwable $e) {
-            error_log('[ghl_provider] Credit refund failed: ' . $e->getMessage());
+            error_log('[ghl_provider][PROVIDER_REJECTION_REFUND_FAILED] ' . json_encode([
+                'req_id' => $providerReqId,
+                'location_hash' => substr(hash('sha256', $locationId), 0, 16),
+                'provider_http_status' => $providerHttpStatus,
+                'error' => substr($e->getMessage(), 0, 300),
+            ]));
         }
+    } else {
+        error_log('[ghl_provider][REFUND_WITHHELD] ' . json_encode([
+            'req_id' => $providerReqId,
+            'location_hash' => substr(hash('sha256', $locationId), 0, 16),
+            'provider_http_status' => $providerHttpStatus,
+            'provider_outcome_ambiguous' => $providerOutcomeAmbiguous,
+            'reason' => 'No confirmed provider request rejection.',
+        ]));
     }
 
     // Signal GHL that the message failed so the badge updates correctly
-    try {
-        require_once __DIR__ . '/../services/GhlSyncService.php';
-        $ghlSyncFail = new \Nola\Services\GhlSyncService($db, $locationId);
-        $failResult  = $ghlSyncFail->syncMessageStatus($messageId, 'Failed');
-        error_log('[ghl_provider][SEMAPHORE_FAIL_STATUS_SYNC] ' . json_encode([
-            'req_id'     => $providerReqId,
-            'messageId'  => $messageId,
-            'ghl_status' => $failResult['ghl_response']['status'] ?? null,
-            'ghl_body'   => substr((string)($failResult['ghl_response']['body'] ?? ''), 0, 200),
-        ]));
-    } catch (\Throwable $e) {
-        error_log('[ghl_provider] Failed status GHL sync error: ' . $e->getMessage());
+    if (!$providerOutcomeAmbiguous) {
+        try {
+            require_once __DIR__ . '/../services/GhlSyncService.php';
+            $ghlSyncFail = new \Nola\Services\GhlSyncService($db, $locationId);
+            $failResult  = $ghlSyncFail->syncMessageStatus($messageId, 'Failed');
+            error_log('[ghl_provider][SEMAPHORE_FAIL_STATUS_SYNC] ' . json_encode([
+                'req_id'     => $providerReqId,
+                'messageId'  => $messageId,
+                'ghl_status' => $failResult['ghl_response']['status'] ?? null,
+                'ghl_body'   => substr((string)($failResult['ghl_response']['body'] ?? ''), 0, 200),
+            ]));
+        } catch (\Throwable $e) {
+            error_log('[ghl_provider] Failed status GHL sync error: ' . $e->getMessage());
+        }
     }
     $failureReason = $gateway_error ?: ProviderResultService::failureMessage($gatewaySummary['errors'] ?? [], $chosenProvider);
     error_log('[ghl_provider][GATEWAY_FAILURE_POST_FLUSH] ' . json_encode([
@@ -1362,7 +1380,7 @@ if (!$gatewayAccepted) {
     ]));
     try {
         MessageSyncService::recordMessageEvent($db, [
-            'origin' => 'ghl_provider_failed',
+            'origin' => $providerOutcomeAmbiguous ? 'ghl_provider_outcome_unknown' : 'ghl_provider_failed',
             'conversation_id' => $convId,
             'conversation_type' => 'direct',
             'conversation_members' => [$normalizedPhone],
@@ -1372,7 +1390,10 @@ if (!$gatewayAccepted) {
             'direction' => 'outbound',
             'sender_id' => $sender,
             'sender_name' => $sender,
-            'status' => 'Failed',
+            'status' => $providerOutcomeAmbiguous ? 'Pending' : 'Failed',
+            'delivery_outcome' => $providerOutcomeAmbiguous ? 'unknown' : 'rejected',
+            'retry_status' => $providerOutcomeAmbiguous ? 'outcome_unknown' : null,
+            'suppress_provider_reference' => $providerOutcomeAmbiguous,
             'ghl_message_id' => $messageId,
             'ghl_contact_id' => $contactId,
             'updated_at' => new \Google\Cloud\Core\Timestamp(new \DateTime()),
@@ -1387,6 +1408,7 @@ if (!$gatewayAccepted) {
             'provider_status' => $firstRes['status'] ?? null,
             'provider_response' => $firstRes['provider_response'] ?? null,
             'provider_error' => $failureReason,
+            'provider_http_status' => $providerHttpStatus,
             'name' => $displayName,
             'conversation_name' => $displayName,
             'message_id' => $localProviderMessageId,
@@ -1408,9 +1430,8 @@ error_log('[ghl_provider][GATEWAY_ACCEPTED_POST_FLUSH] ' . json_encode([
 $now        = new \DateTime();
 $ts         = new \Google\Cloud\Core\Timestamp($now);
 $firstRes = $gatewayResults[0] ?? [];
-$providerRawMessageId = isset($storedMsgId) ? (string)$storedMsgId : (string)($messageId ?? uniqid('ghl_'));
-$providerReferenceId = $firstRes['provider_reference_id'] ?? $providerRawMessageId;
-$providerMessageId = $firstRes['provider_message_id'] ?? $providerReferenceId;
+$providerReferenceId = $firstRes['provider_reference_id'] ?? $firstRes['provider_message_id'] ?? null;
+$providerMessageId = $firstRes['provider_message_id'] ?? $firstRes['provider_reference_id'] ?? null;
 $storedMsgId = $localProviderMessageId;
 $rawMsgStatus = strtolower($firstRes['status'] ?? 'queued');
 $initialStatus = 'Sending';

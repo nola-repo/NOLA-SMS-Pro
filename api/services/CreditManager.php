@@ -2,6 +2,7 @@
 
 require_once __DIR__ . '/../webhook/firestore_client.php';
 require_once __DIR__ . '/ReferenceId.php';
+require_once __DIR__ . '/GhlBalanceSyncQueue.php';
 
 use Google\Cloud\Core\Timestamp;
 
@@ -937,90 +938,25 @@ class CreditManager
         return $this->db->collection('agency_wallet')->document($agency_id);
     }
 
-    /**
-     * Idempotently refunds credits when the SMS provider connection timed out.
-     *
-     * Safe to call only for confirmed TCP/cURL connection timeouts — NOT for
-     * delivery failures (provider accepted the message but later failed delivery).
-     * A timeout means the provider never received the request, so no SMS was sent.
-     *
-     * @param string      $location_id          The subaccount location ID
-     * @param int         $amount               Credits to refund (must match what was deducted)
-     * @param string      $billing_reference_id The original billing reference ID for this send
-     * @param string|null $agency_id            Agency ID if dual-wallet deduction was active
-     * @param bool        $refund_agency_wallet Whether to also refund the agency wallet
-     * @return array{refunded:bool, amount:int, reason?:string}
-     */
-    public function refundOnTimeout(
+    private function refundSmsCharge(
         string $location_id,
         int $amount,
         string $billing_reference_id,
-        ?string $agency_id = null,
-        bool $refund_agency_wallet = false
+        ?string $agency_id,
+        bool $refund_agency_wallet,
+        string $refundType
     ): array {
+        if ($refundType !== 'provider_rejection_refund') {
+            return ['refunded' => false, 'amount' => 0, 'reason' => 'refund_type_not_allowed'];
+        }
         if ($amount <= 0 || trim($location_id) === '' || trim($billing_reference_id) === '') {
             return ['refunded' => false, 'amount' => 0, 'reason' => 'nothing_to_refund'];
         }
 
-        // Idempotency guard: check if we already issued a timeout refund for this reference
-        $refundRef = 'timeout_refund_' . $billing_reference_id;
-        try {
-            $existing = $this->db->collection('credit_transactions')
-                ->where('reference_id', '=', $refundRef)
-                ->limit(1)
-                ->documents();
-            foreach ($existing as $doc) {
-                if ($doc->exists() && ($doc->data()['type'] ?? '') === 'timeout_refund') {
-                    return ['refunded' => false, 'amount' => 0, 'reason' => 'already_refunded'];
-                }
-            }
-        } catch (\Throwable $e) {
-            error_log('[CreditManager][refundOnTimeout] Idempotency check failed: ' . $e->getMessage());
-        }
-
-        try {
-            $this->add_credits(
-                $location_id,
-                $amount,
-                $refundRef,
-                'Refund — SMS not sent (provider connection timed out)',
-                'timeout_refund'
-            );
-
-            if ($refund_agency_wallet && $agency_id !== null && trim($agency_id) !== '') {
-                $this->add_credits(
-                    $agency_id,
-                    $amount,
-                    $refundRef . '_agency',
-                    'Agency refund — SMS not sent (provider connection timed out)',
-                    'timeout_refund',
-                    'agency'
-                );
-            }
-
-            error_log('[CreditManager][refundOnTimeout] Refunded ' . $amount . ' credits to loc=' . $location_id . ' ref=' . $billing_reference_id);
-            return ['refunded' => true, 'amount' => $amount];
-        } catch (\Throwable $e) {
-            error_log('[CreditManager][refundOnTimeout] Refund failed for loc=' . $location_id . ': ' . $e->getMessage());
-            return ['refunded' => false, 'amount' => 0, 'reason' => 'refund_exception: ' . $e->getMessage()];
-        }
-    }
-
-    public function refundRetryTimeout(
-        string $location_id,
-        int $amount,
-        string $billing_reference_id,
-        ?string $agency_id = null,
-        bool $refund_agency_wallet = false
-    ): array {
-        if ($amount <= 0 || trim($location_id) === '' || trim($billing_reference_id) === '') {
-            return ['refunded' => false, 'amount' => 0, 'reason' => 'nothing_to_refund'];
-        }
-
-        $refundRef = 'timeout_refund_' . $billing_reference_id;
+        $refundRef = $refundType . '_' . $billing_reference_id;
         $subaccountRef = $this->get_account_ref($location_id);
         $subTxRef = $this->db->collection('credit_transactions')->document(
-            self::safeTransactionDocId('timeout_refund_', $billing_reference_id)
+            self::safeTransactionDocId($refundType . '_', $billing_reference_id)
         );
 
         $agency_id = trim((string)($agency_id ?? ''));
@@ -1031,7 +967,7 @@ class CreditManager
             $agencyRef = $this->get_agency_ref($agency_id);
             $agencyWalletRef = $this->db->collection('agency_wallet')->document($agency_id);
             $agencyTxRef = $this->db->collection('credit_transactions')->document(
-                self::safeTransactionDocId('timeout_refund_', $billing_reference_id . '_agency')
+                self::safeTransactionDocId($refundType . '_', $billing_reference_id . '_agency')
             );
         }
 
@@ -1044,6 +980,7 @@ class CreditManager
                 $agencyTxRef,
                 $amount,
                 $refundRef,
+                $refundType,
                 $location_id,
                 $agency_id
             ) {
@@ -1081,11 +1018,13 @@ class CreditManager
                     'transaction_reference_id' => ReferenceId::generate('TXN'),
                     'account_id' => self::integration_doc_id_for_location($location_id),
                     'wallet_scope' => 'subaccount',
-                    'type' => 'timeout_refund',
+                    // Keep the public ledger category stable for existing UI filters.
+                    'type' => 'refund',
+                    'refund_reason' => 'provider_request_rejection',
                     'amount' => $amount,
                     'balance_after' => $newSubBalance,
                     'reference_id' => $refundRef,
-                    'description' => 'Refund - SMS not confirmed after provider timeout retries',
+                    'description' => 'Refund - SMS provider explicitly rejected the request',
                     'created_at' => $ts,
                 ]);
 
@@ -1108,11 +1047,12 @@ class CreditManager
                         'account_id' => $agency_id,
                         'target_account' => self::integration_doc_id_for_location($location_id),
                         'wallet_scope' => 'agency',
-                        'type' => 'timeout_refund',
+                        'type' => 'refund',
+                        'refund_reason' => 'provider_request_rejection',
                         'amount' => $amount,
                         'balance_after' => $newAgencyBalance,
                         'reference_id' => $refundRef . '_agency',
-                        'description' => 'Agency refund - SMS not confirmed after provider timeout retries',
+                        'description' => 'Agency refund - SMS provider explicitly rejected the request',
                         'created_at' => $ts,
                     ]);
                 }
@@ -1129,25 +1069,50 @@ class CreditManager
             }
             return $result;
         } catch (\Throwable $e) {
-            error_log('[CreditManager][refundRetryTimeout] Refund failed for loc=' . $location_id . ': ' . $e->getMessage());
+            error_log('[CreditManager][refundSmsCharge] Refund failed for loc=' . $location_id . ': ' . $e->getMessage());
             return ['refunded' => false, 'amount' => 0, 'reason' => 'refund_exception: ' . $e->getMessage()];
         }
     }
 
-    public function refundTrialUsageOnTimeout(string $location_id, int $amount, string $billing_reference_id): array
+    public function refundProviderRequestRejection(
+        string $location_id,
+        int $amount,
+        string $billing_reference_id,
+        ?string $agency_id = null,
+        bool $refund_agency_wallet = false
+    ): array {
+        return $this->refundSmsCharge(
+            $location_id,
+            $amount,
+            $billing_reference_id,
+            $agency_id,
+            $refund_agency_wallet,
+            'provider_rejection_refund'
+        );
+    }
+
+    private function refundTrialUsage(
+        string $location_id,
+        int $amount,
+        string $billing_reference_id,
+        string $refundType
+    ): array
     {
+        if ($refundType !== 'provider_rejection_trial_refund') {
+            return ['refunded' => false, 'amount' => 0, 'reason' => 'refund_type_not_allowed'];
+        }
         if ($amount <= 0 || trim($location_id) === '' || trim($billing_reference_id) === '') {
             return ['refunded' => false, 'amount' => 0, 'reason' => 'nothing_to_refund'];
         }
 
         $integrationRef = $this->db->collection('integrations')->document(self::integration_doc_id_for_location($location_id));
         $txRef = $this->db->collection('credit_transactions')->document(
-            self::safeTransactionDocId('timeout_trial_refund_', $billing_reference_id)
+            self::safeTransactionDocId($refundType . '_', $billing_reference_id)
         );
-        $refundRef = 'timeout_trial_refund_' . $billing_reference_id;
+        $refundRef = $refundType . '_' . $billing_reference_id;
 
         try {
-            $result = $this->db->runTransaction(function ($transaction) use ($integrationRef, $txRef, $amount, $refundRef, $location_id) {
+            $result = $this->db->runTransaction(function ($transaction) use ($integrationRef, $txRef, $amount, $refundRef, $location_id, $refundType) {
                 $txSnap = $transaction->snapshot($txRef);
                 if ($txSnap->exists()) {
                     return ['refunded' => false, 'amount' => 0, 'reason' => 'already_refunded'];
@@ -1169,10 +1134,11 @@ class CreditManager
                     'transaction_reference_id' => ReferenceId::generate('TXN'),
                     'account_id' => self::integration_doc_id_for_location($location_id),
                     'wallet_scope' => 'trial',
-                    'type' => 'timeout_trial_refund',
+                    'type' => 'refund',
+                    'refund_reason' => 'provider_request_rejection',
                     'amount' => $amount,
                     'reference_id' => $refundRef,
-                    'description' => 'Trial usage restored - SMS not confirmed after provider timeout retries',
+                    'description' => 'Trial usage restored - SMS provider explicitly rejected the request',
                     'created_at' => $ts,
                 ]);
 
@@ -1182,9 +1148,19 @@ class CreditManager
             $this->invalidateSubaccountCache($location_id);
             return $result;
         } catch (\Throwable $e) {
-            error_log('[CreditManager][refundTrialUsageOnTimeout] Refund failed for loc=' . $location_id . ': ' . $e->getMessage());
+            error_log('[CreditManager][refundTrialUsage] Refund failed for loc=' . $location_id . ': ' . $e->getMessage());
             return ['refunded' => false, 'amount' => 0, 'reason' => 'refund_exception: ' . $e->getMessage()];
         }
+    }
+
+    public function refundTrialUsageOnProviderRejection(string $location_id, int $amount, string $billing_reference_id): array
+    {
+        return $this->refundTrialUsage(
+            $location_id,
+            $amount,
+            $billing_reference_id,
+            'provider_rejection_trial_refund'
+        );
     }
 
     private static function safeTransactionDocId(string $prefix, string $reference): string
@@ -1212,12 +1188,24 @@ class CreditManager
                     }
                 }
 
-                // Best-effort sync updated credit balance to central GHL contact
+                // Keep cross-system GHL calls out of the SMS critical path.
+                // The queue coalesces repeated changes by location and is
+                // drained by the scheduled balance-sync worker.
                 try {
-                    $newBal = $this->get_balance($rawLocId);
-                    require_once __DIR__ . '/NotificationService.php';
-                    NotificationService::syncCentralBalanceContact($this->db, $rawLocId, $newBal);
-                } catch (\Throwable $ignored) {
+                    $queueStartedAt = microtime(true);
+                    GhlBalanceSyncQueue::enqueue($this->db, $rawLocId);
+                    error_log(json_encode([
+                        'event' => 'ghl_balance_sync_enqueued',
+                        'request_id' => class_exists('NolaPerformance') ? NolaPerformance::currentRequestId() : null,
+                        'location_hash' => substr(hash('sha256', $rawLocId), 0, 16),
+                        'enqueue_ms' => round((microtime(true) - $queueStartedAt) * 1000, 1),
+                    ]));
+                } catch (\Throwable $queueError) {
+                    error_log('[CreditManager] GHL balance sync enqueue failed: ' . json_encode([
+                        'request_id' => class_exists('NolaPerformance') ? NolaPerformance::currentRequestId() : null,
+                        'location_hash' => substr(hash('sha256', $rawLocId), 0, 16),
+                        'error' => substr($queueError->getMessage(), 0, 300),
+                    ]));
                 }
             }
         } catch (\Throwable $e) {

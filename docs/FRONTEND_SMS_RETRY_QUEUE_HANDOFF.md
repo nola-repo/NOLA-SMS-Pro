@@ -132,7 +132,7 @@ Recommended badges:
 - `Pending` + `retry_status === 'pending_retry'`: amber badge, "Retrying... Attempt X/3".
 - `Pending` + `retry_status === 'processing'`: amber animated badge, "Retrying now...".
 - `Sent`: success badge.
-- `Failed` + `origin === 'retry_worker_exhausted'`: failed badge with tooltip "Retries exhausted. Credits were restored if billing was charged."
+- `Failed` + `origin === 'retry_worker_exhausted'`: failed badge; only a confirmed provider request rejection is refundable. Ambiguous sends remain unconfirmed and must be checked with the provider before another send.
 
 ## Admin Retry Queue View
 
@@ -160,12 +160,13 @@ Suggested columns:
 
 ## Backend Guarantees
 
-- Semaphore and UniSMS cURL/HTTP 408 timeouts throw typed `SmsProviderTimeoutException` subclasses.
+- Timeout exceptions carry whether request bytes may have reached the provider; only known pre-upload failures and explicit HTTP 429 rejections are automatically retried.
+- HTTP 408/5xx and post-upload timeouts are marked `outcome_unknown`, left pending for provider reconciliation, and are not automatically resent or refunded.
 - Custom Semaphore sender IDs are not swapped to UniSMS defaults during failover.
 - `StatusSync` skips retry-worker-owned messages while they are `pending_retry` or `processing`.
 - The retry worker claims queue docs before sending and uses a lease to recover stale `processing` jobs.
-- Paid credit refunds and free trial usage restoration are idempotent on final exhaustion.
-- GHL is synced only on terminal retry outcomes: delivered for `Sent`, failed for `Failed`.
+- Paid credit refunds and free trial usage restoration are idempotent and occur only for confirmed provider 4xx request rejections other than HTTP 408.
+- Retry exhaustion does not trigger a credit refund. GHL is marked failed only for confirmed terminal outcomes; unknown sends remain pending.
 
 ## Deployment Checklist
 

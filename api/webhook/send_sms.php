@@ -9,6 +9,7 @@ require_once __DIR__ . '/../performance_logger.php';
 header('Content-Type: application/json');
 
 NolaPerformance::start('webhook/send_sms');
+NolaPerformance::begin('pre_provider');
 
 $config = require __DIR__ . '/config.php';
 require __DIR__ . '/firestore_client.php';
@@ -828,6 +829,7 @@ $requestedSender = $customData['sendername'] ?? $payload['sendername'] ?? $data[
 //   ? If the subaccount's approved sender is not on the master account,
 //     fall back to the default (NOLASMSPro) to guarantee delivery.
 
+NolaPerformance::begin('sender_resolution');
 $senderResolution = SenderResolver::resolve(
     $db,
     (string)$locId,
@@ -847,6 +849,7 @@ $apiKeySource      = $senderResolution['api_key_source'];
 $billingAgencyId   = '';
 $billingMasterLock = false;
 $billingReferenceId = null;
+NolaPerformance::end('sender_resolution');
 
 if ($providerValidation = ProviderResultService::providerMessageValidation($providerPreference, $message)) {
     $validationMessage = $providerValidation['message'];
@@ -1057,6 +1060,7 @@ error_log("[send_sms] BILLING DECISION for loc={$locId}: " . json_encode([
 ]));
 
 // -- Credit Deduction & Trial --------------------------------------------------
+NolaPerformance::begin('credit_billing');
 if ($bypassBilling) {
     // Free system notification — no trial counter increment, no wallet deduction.
     $required_credits = 0;
@@ -1209,22 +1213,18 @@ if ($bypassBilling) {
         exit;
     }
 
-    // -- 4. Low Balance Alert -------------------------------------------------
-    try {
-        require_once __DIR__ . '/../services/NotificationService.php';
-        $newBalance = $creditManager->get_balance($account_id);
-        NotificationService::checkLowBalance($db, $locId, $newBalance);
-    } catch (\Throwable $e) {
-        error_log('[LowBalanceAlert] ' . $e->getMessage());
-    }
 }
+NolaPerformance::end('credit_billing');
 
 $all_results = [];
 $gateway_errors = [];
 $total_status = 200;
 $provider_http_status = null;
+$providerOutcomeAmbiguous = false;
 $chosenProvider = 'semaphore';
 
+NolaPerformance::end('pre_provider');
+NolaPerformance::begin('provider_send');
 try {
     $gatewayResults = $gateway->send(
         $validNumbers,
@@ -1240,6 +1240,8 @@ try {
     $gateway_errors = $gatewaySummary['errors'];
     $provider_http_status = $gatewaySummary['provider_http_status'];
     $total_status = $gatewaySummary['http_status'];
+    $providerOutcomeAmbiguous = $provider_http_status === 408
+        || ($provider_http_status !== null && $provider_http_status >= 500 && $provider_http_status < 600);
 
     Logger::info('Gateway send completed', [
         'provider'       => $chosenProvider,
@@ -1251,8 +1253,16 @@ try {
         'failed_count'   => $gatewaySummary['failed_count'],
     ]);
 } catch (\Throwable $e) {
+    $preferredProvider = strtolower(trim((string)$providerPreference));
+    if (str_contains($preferredProvider, 'unisms')) {
+        $chosenProvider = 'unisms';
+    } elseif (str_contains($preferredProvider, 'semaphore')) {
+        $chosenProvider = 'semaphore';
+    } else {
+        $chosenProvider = $gateway->getProviderName();
+    }
     Logger::error('Gateway send threw exception', [
-        'provider'    => $gateway->getProviderName(),
+        'provider'    => $chosenProvider,
         'location_id' => $locId,
         'exception'   => $e->getMessage(),
     ]);
@@ -1260,37 +1270,17 @@ try {
     $gateway_errors = $gatewaySummary['errors'];
     $provider_http_status = $gatewaySummary['provider_http_status'];
     $total_status = $gatewaySummary['http_status'];
+    $providerOutcomeAmbiguous = $e instanceof SmsProviderTimeoutException
+        && $e->requestMayHaveReachedProvider;
+    $providerOutcomeAmbiguous = $providerOutcomeAmbiguous
+        || $provider_http_status === 408
+        || ($provider_http_status !== null && $provider_http_status >= 500 && $provider_http_status < 600);
     
-    // Refund credits if the provider connection timed out.
-    // A timeout means the provider never received the request -- no SMS was sent.
-    // Safe to refund immediately unlike delivery failures which are ambiguous.
-    if (!$bypassBilling && !$usingFreeCredits && $billingReferenceId !== null
-        && stripos($e->getMessage(), 'Connection timed out') !== false
-    ) {
-        try {
-            $refundResult = $creditManager->refundOnTimeout(
-                (string)$account_id,
-                $required_credits,
-                (string)$billingReferenceId,
-                $billingAgencyId ?: null,
-                (bool)($billingMasterLock ?? false)
-            );
-            Logger::info('Timeout refund issued', [
-                'location_id'  => $locId,
-                'reference_id' => $billingReferenceId,
-                'refunded'     => $refundResult['refunded'],
-                'amount'       => $refundResult['amount'],
-                'reason'       => $refundResult['reason'] ?? null,
-            ]);
-        } catch (\Throwable $refundEx) {
-            Logger::error('Timeout refund failed', [
-                'location_id' => $locId,
-                'exception'   => $refundEx->getMessage(),
-            ]);
-        }
-    }
+    $persistedError = $providerOutcomeAmbiguous
+        ? 'Provider outcome unconfirmed; verify provider records before retrying. ' . $e->getMessage()
+        : $e->getMessage();
 
-    // Create dummy failed results so Firestore logging still executes and the UI shows 'Failed' instead of disappearing
+    // Persist a visible message record even when the provider returned no message ID.
     $all_results = array_map(function($num) use ($e) {
         return [
             'message_id' => 'failed_' . bin2hex(random_bytes(4)),
@@ -1299,10 +1289,130 @@ try {
             'error' => $e->getMessage()
         ];
     }, $validNumbers);
+    if ($providerOutcomeAmbiguous) {
+        foreach ($all_results as &$failedResult) {
+            $failedResult['delivery_outcome'] = 'unknown';
+            $failedResult['error'] = $persistedError;
+            $failedResult['provider_reference_id'] = null;
+            $failedResult['provider_message_id'] = null;
+        }
+        unset($failedResult);
+        $gateway_errors = [$persistedError];
+    }
+}
+
+if ($provider_http_status === 408 || ($provider_http_status !== null && $provider_http_status >= 500 && $provider_http_status < 600)) {
+    $providerOutcomeAmbiguous = true;
+    foreach ($all_results as &$failedResult) {
+        if (is_array($failedResult) && ProviderResultService::isFailedStatus($failedResult['status'] ?? null)) {
+            $failedResult['delivery_outcome'] = 'unknown';
+            $failedResult['provider_reference_id'] = null;
+            $failedResult['provider_message_id'] = null;
+            $reason = trim((string)($failedResult['error'] ?? ''));
+            if (!str_contains(strtolower($reason), 'outcome unconfirmed')) {
+                $failedResult['error'] = 'Provider outcome unconfirmed; verify provider records before retrying. ' . $reason;
+            }
+        }
+    }
+    unset($failedResult);
+    if (!empty($gateway_errors)) {
+        $firstError = (string)($gateway_errors[0] ?? 'Provider response was not confirmed.');
+        if (!str_contains(strtolower($firstError), 'outcome unconfirmed')) {
+            $gateway_errors[0] = 'Provider outcome unconfirmed; verify provider records before retrying. ' . $firstError;
+        }
+    }
+}
+
+NolaPerformance::end('provider_send');
+
+// Refund only a definitive provider request rejection. HTTP 408, provider 5xx,
+// and transport timeouts can have ambiguous acceptance and must be reconciled.
+$isExplicit4xxRejection = $provider_http_status !== null
+    && $provider_http_status >= 400
+    && $provider_http_status < 500
+    && $provider_http_status !== 408;
+$rejectedRecipients = 0;
+$resolvedProvider = SenderResolver::normalizeProvider($chosenProvider);
+if ($resolvedProvider === 'unisms' && !empty($all_results)) {
+    foreach ($all_results as $resultRow) {
+        if (!is_array($resultRow) || !ProviderResultService::isFailedStatus($resultRow['status'] ?? null)) {
+            continue;
+        }
+        $rowStatus = isset($resultRow['provider_http_status']) && is_numeric($resultRow['provider_http_status'])
+            ? (int)$resultRow['provider_http_status']
+            : null;
+        if ($rowStatus !== null && $rowStatus >= 400 && $rowStatus < 500 && $rowStatus !== 408) {
+            $rejectedRecipients++;
+        }
+    }
+    if ($rejectedRecipients === 0 && $num_recipients === 1 && $isExplicit4xxRejection) {
+        $rejectedRecipients = 1;
+    }
+} elseif ($isExplicit4xxRejection) {
+        // Semaphore submits a multi-recipient request as one provider request.
+        // A definitive 4xx rejection applies to the whole request.
+    $rejectedRecipients = $num_recipients;
+}
+
+$rejectedRecipients = min($num_recipients, max(0, $rejectedRecipients));
+$refundCredits = $rejectedRecipients > 0
+    ? CreditManager::calculateRequiredCredits($message, $rejectedRecipients)
+    : 0;
+$creditsRefunded = false;
+$billingRollbackStatus = $bypassBilling ? 'skipped_billing_bypassed' : 'not_needed';
+$billingRollbackError = null;
+
+if ($refundCredits > 0 && !$bypassBilling && $billingReferenceId !== null) {
+    NolaPerformance::begin('provider_rejection_refund');
+    try {
+        if ($usingFreeCredits) {
+            $refundResult = $creditManager->refundTrialUsageOnProviderRejection(
+                (string)$locId,
+                $refundCredits,
+                (string)$billingReferenceId
+            );
+        } else {
+            $refundResult = $creditManager->refundProviderRequestRejection(
+                (string)$account_id,
+                $refundCredits,
+                (string)$billingReferenceId,
+                $billingAgencyId ?: null,
+                (bool)($billingMasterLock ?? false)
+            );
+        }
+        $creditsRefunded = (bool)($refundResult['refunded'] ?? false);
+        $billingRollbackStatus = $creditsRefunded ? 'refunded' : 'refund_failed';
+        $billingRollbackError = $creditsRefunded ? null : (string)($refundResult['reason'] ?? 'Provider rejection refund was not applied.');
+        Logger::info('Provider request rejection refund processed', [
+            'location_id' => $locId,
+            'reference_id' => $billingReferenceId,
+            'provider_http_status' => $provider_http_status,
+            'rejected_recipients' => $rejectedRecipients,
+            'refunded' => $refundResult['refunded'] ?? false,
+            'amount' => $refundResult['amount'] ?? 0,
+            'reason' => $refundResult['reason'] ?? null,
+        ]);
+    } catch (\Throwable $refundEx) {
+        Logger::error('Provider request rejection refund failed', [
+            'location_id' => $locId,
+            'provider_http_status' => $provider_http_status,
+            'rejected_recipients' => $rejectedRecipients,
+            'exception' => $refundEx->getMessage(),
+        ]);
+    }
+    NolaPerformance::end('provider_rejection_refund');
+} elseif ($isExplicit4xxRejection && $num_recipients > 1 && $rejectedRecipients === 0) {
+    $billingRollbackStatus = 'refund_not_verified';
+    Logger::info('Bulk SMS refund skipped because a definitive per-recipient rejection could not be verified', [
+        'location_id' => $locId,
+        'provider' => $chosenProvider,
+        'provider_http_status' => $provider_http_status,
+    ]);
 }
 
 
 /* |-------------------------------------------------------------------------- | SAVE FIRESTORE |-------------------------------------------------------------------------- */
+NolaPerformance::begin('message_persistence');
 $saved_message_ids = [];
 $message_results = array_values(array_filter($all_results, function ($msg) {
     return is_array($msg) && !empty($msg['message_id']);
@@ -1332,8 +1442,9 @@ if (!empty($message_results)) {
         $recipientArr = $recipientRaw ? clean_numbers($recipientRaw) : [];
         $recipient = $recipientArr[0] ?? $validNumbers[0];
         $providerMessageId = (string)$msg['message_id'];
-        $providerReferenceId = $msg['provider_reference_id'] ?? $providerMessageId;
-        $normalizedProviderMessageId = $msg['provider_message_id'] ?? $providerReferenceId;
+        $isOutcomeUnknown = ($msg['delivery_outcome'] ?? null) === 'unknown';
+        $providerReferenceId = $isOutcomeUnknown ? null : ($msg['provider_reference_id'] ?? $msg['provider_message_id'] ?? null);
+        $normalizedProviderMessageId = $isOutcomeUnknown ? null : ($msg['provider_message_id'] ?? $msg['provider_reference_id'] ?? null);
         $messageId = build_local_sms_log_id((string)$locId, (string)$chosenProvider, $providerMessageId, (string)$recipient, $batch_id ? (string)$batch_id : null);
         $saved_message_ids[] = $messageId;
 
@@ -1387,8 +1498,12 @@ if (!empty($message_results)) {
             'sender_source' => $senderResolution['sender_source'] ?? null,
             'using_custom_key' => $usingCustomSender,
             'provider_status' => $msg['status'] ?? null,
+            'provider_http_status' => $msg['provider_http_status'] ?? $provider_http_status,
             'provider_response' => $msg['provider_response'] ?? null,
             'provider_error' => $msg['error'] ?? null,
+            'delivery_outcome' => $msg['delivery_outcome'] ?? null,
+            'retry_status' => $isOutcomeUnknown ? 'outcome_unknown' : null,
+            'suppress_provider_reference' => $isOutcomeUnknown,
             'idempotency_key' => $idempotencyKey ?? null,
             'is_system' => $isSystemNotification,
         ]);
@@ -1440,10 +1555,13 @@ if (!empty($message_results)) {
             'recipient_key' => $recipient_key ?? $recipient,
             'credits_used' => $credits_per_message,
             'conversation_id' => $conversation_id,
-            'provider_reference_id' => $msg['provider_reference_id'] ?? $messageId,
-            'provider_message_id' => $msg['provider_message_id'] ?? ($msg['provider_reference_id'] ?? $messageId),
+            'provider_reference_id' => $isOutcomeUnknown ? null : ($msg['provider_reference_id'] ?? $msg['provider_message_id'] ?? null),
+            'provider_message_id' => $isOutcomeUnknown ? null : ($msg['provider_message_id'] ?? $msg['provider_reference_id'] ?? null),
             'provider_status' => $msg['status'] ?? null,
+            'provider_http_status' => $msg['provider_http_status'] ?? $provider_http_status,
             'provider_error' => $msg['error'] ?? null,
+            'delivery_outcome' => $msg['delivery_outcome'] ?? null,
+            'retry_status' => $isOutcomeUnknown ? 'outcome_unknown' : null,
             'provider_response' => $msg['provider_response'] ?? null,
             'idempotency_key' => $idempotencyKey ?? null,
             'is_system' => $isSystemNotification
@@ -1585,65 +1703,14 @@ $gatewayAccepted = ProviderResultService::accepted(
     $gateway_errors
 );
 
-$creditsRefunded = false;
-$billingRollbackStatus = $bypassBilling ? 'skipped_billing_bypassed' : 'not_needed';
-$billingRollbackError = null;
-
 if (!$gatewayAccepted && !$bypassBilling) {
-    $billingRollbackStatus = 'pending';
-    if ($usingFreeCredits) {
-        try {
-            $intRef->set([
-                'free_usage_count' => \Google\Cloud\Firestore\FieldValue::increment(-$required_credits),
-                'updated_at'       => new \Google\Cloud\Core\Timestamp(new \DateTime()),
-            ], ['merge' => true]);
-
-            if ($billingReferenceId !== null) {
-                $trialTxDocs = $db->collection('credit_transactions')
-                    ->where('account_id', '=', CreditManager::integration_doc_id_for_location($account_id))
-                    ->where('reference_id', '=', $billingReferenceId)
-                    ->documents();
-                foreach ($trialTxDocs as $trialTxDoc) {
-                    if ($trialTxDoc->exists()) {
-                        $trialTxDoc->reference()->delete();
-                    }
-                }
-            }
-            $creditsRefunded = true;
-            $billingRollbackStatus = 'refunded';
-        } catch (\Throwable $e) {
-            error_log('[send_sms] Trial rollback failed after gateway rejection: ' . $e->getMessage());
-            $billingRollbackStatus = 'failed';
-            $billingRollbackError = $e->getMessage();
-        }
-    } else {
-        try {
-            $refundRef = 'refund_' . ($billingReferenceId ?? bin2hex(random_bytes(4)));
-            $creditManager->add_credits(
-                $account_id,
-                $required_credits,
-                $refundRef,
-                'Refund - SMS failed to send (' . ucfirst($chosenProvider) . ' rejected)',
-                'refund'
-            );
-
-            if ($billingMasterLock && $billingAgencyId !== '') {
-                $creditManager->add_credits(
-                    $billingAgencyId,
-                    $required_credits,
-                    $refundRef . '_agency',
-                    'Agency refund - SMS failed to send (' . ucfirst($chosenProvider) . ' rejected)',
-                    'refund',
-                    'agency'
-                );
-            }
-            $creditsRefunded = true;
-            $billingRollbackStatus = 'refunded';
-        } catch (\Throwable $e) {
-            error_log('[send_sms] Credit refund failed after gateway rejection: ' . $e->getMessage());
-            $billingRollbackStatus = 'failed';
-            $billingRollbackError = $e->getMessage();
-        }
+    if ($creditsRefunded) {
+        $billingRollbackStatus = 'refunded';
+    } elseif ($isExplicit4xxRejection && $billingRollbackStatus === 'not_needed') {
+        $billingRollbackStatus = 'refund_not_applied';
+    } elseif (!$isExplicit4xxRejection && $billingReferenceId !== null) {
+        $billingRollbackStatus = 'reconciliation_required';
+        $billingRollbackError = 'Provider outcome was not a confirmed request rejection; automatic refund was withheld.';
     }
 }
 

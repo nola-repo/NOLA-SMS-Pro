@@ -64,6 +64,16 @@ final class NolaPerformance
         }
     }
 
+    /**
+     * Return the ID assigned to this request so downstream provider logs can
+     * be correlated with the API performance record.
+     */
+    public static function currentRequestId(): ?string
+    {
+        $requestId = self::$request['request_id'] ?? null;
+        return is_string($requestId) && $requestId !== '' ? $requestId : null;
+    }
+
     public static function end(string $name): void
     {
         if (self::$request === null) {

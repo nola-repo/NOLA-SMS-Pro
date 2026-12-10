@@ -139,34 +139,74 @@ function retry_extract_http_code(array $row, ?string $error = null): ?int
 
 function retry_is_transient_provider_failure(?string $provider, ?string $error, array $row = []): bool
 {
-    $provider = strtolower(trim((string)($provider ?? '')));
     $errorText = strtolower(trim((string)($error ?? ($row['error'] ?? ''))));
     $httpCode = retry_extract_http_code($row, $error);
 
-    if (in_array($httpCode, [408, 429, 500, 502, 503, 504], true)) {
+    // Only a provider 429 explicitly confirms that this send was rejected and
+    // is safe to retry. A timeout or 5xx may follow provider acceptance.
+    if ($httpCode === 429) {
         return true;
     }
-    if ($httpCode !== null && $httpCode >= 500 && $httpCode < 600) {
-        return true;
+    if ($httpCode === 408 || ($httpCode !== null && $httpCode >= 500 && $httpCode < 600)) {
+        return false;
     }
 
-    foreach ([
-        'timed out',
-        'timeout',
-        'rate limited',
-        'too many requests',
-        'temporarily unavailable',
-        'server error',
-        'circuit breaker',
-        'connection reset',
-        'connection aborted',
-    ] as $needle) {
+    foreach (['rate limited', 'too many requests'] as $needle) {
         if ($errorText !== '' && str_contains($errorText, $needle)) {
             return true;
         }
     }
 
-    return $provider === 'semaphore' && str_contains($errorText, 'http 5');
+    return false;
+}
+
+function retry_refund_explicit_provider_rejection(array $data, string $locationId, int $httpCode): void
+{
+    if ($httpCode < 400 || $httpCode >= 500 || $httpCode === 408) {
+        return;
+    }
+
+    $billingCharged = (bool)($data['billing_charged'] ?? false);
+    $amount = (int)($data['required_credits'] ?? 0);
+    $billingReferenceId = trim((string)($data['billing_reference_id'] ?? ''));
+    if (!$billingCharged || $amount <= 0 || $billingReferenceId === '') {
+        return;
+    }
+
+    try {
+        $creditManager = new CreditManager();
+        if (!empty($data['using_free_credits'])) {
+            $result = $creditManager->refundTrialUsageOnProviderRejection(
+                $locationId,
+                $amount,
+                $billingReferenceId
+            );
+        } else {
+            $result = $creditManager->refundProviderRequestRejection(
+                $locationId,
+                $amount,
+                $billingReferenceId,
+                (string)($data['agency_id'] ?? '') ?: null,
+                (bool)($data['billing_master_lock'] ?? false)
+            );
+        }
+
+        error_log('[retry_sms_queue][PROVIDER_REJECTION_REFUND] ' . json_encode([
+            'retry_doc_id' => $data['retry_doc_id'] ?? null,
+            'location_hash' => substr(hash('sha256', $locationId), 0, 16),
+            'provider_http_status' => $httpCode,
+            'refunded' => $result['refunded'] ?? false,
+            'amount' => $result['amount'] ?? 0,
+            'reason' => $result['reason'] ?? null,
+        ]));
+    } catch (\Throwable $e) {
+        error_log('[retry_sms_queue][PROVIDER_REJECTION_REFUND_FAILED] ' . json_encode([
+            'retry_doc_id' => $data['retry_doc_id'] ?? null,
+            'location_hash' => substr(hash('sha256', $locationId), 0, 16),
+            'provider_http_status' => $httpCode,
+            'error' => substr($e->getMessage(), 0, 300),
+        ]));
+    }
 }
 
 function reschedule_retry_doc($db, $docRef, array $data, int $newAttempts, int $maxAttempts, string $reason, ?string $provider = null, ?int $minimumDelaySeconds = null): string
@@ -335,8 +375,21 @@ function process_retry_doc($db, $docRef, array $data, string $workerId): string
 
         if (empty($firstRes['message_id']) || $isHardFail) {
             $reason = $firstRes['error'] ?? ('Provider returned failure status: ' . ($firstRes['status'] ?? 'unknown'));
+            $providerHttpStatus = retry_extract_http_code($firstRes, $reason);
+            if ($providerHttpStatus === 408 || ($providerHttpStatus !== null && $providerHttpStatus >= 500 && $providerHttpStatus < 600)) {
+                $reason = 'Provider outcome unconfirmed; automatic retry stopped to prevent duplicates. ' . $reason;
+                finalize_retry_ambiguous($db, $docRef, $data, $newAttempts, $reason);
+                return 'outcome_unknown';
+            }
             if (retry_is_transient_provider_failure($res['provider'] ?? $providerPref, $reason, $firstRes)) {
-                return reschedule_retry_doc($db, $docRef, $data, $newAttempts, $maxAttempts, $reason, $res['provider'] ?? $providerPref);
+                $retryOutcome = reschedule_retry_doc($db, $docRef, $data, $newAttempts, $maxAttempts, $reason, $res['provider'] ?? $providerPref);
+                if ($retryOutcome === 'exhausted' && $providerHttpStatus !== null) {
+                    retry_refund_explicit_provider_rejection($data, $locationId, $providerHttpStatus);
+                }
+                return $retryOutcome;
+            }
+            if ($providerHttpStatus !== null) {
+                retry_refund_explicit_provider_rejection($data, $locationId, $providerHttpStatus);
             }
             finalize_retry_exhausted($db, $docRef, $data, $newAttempts, $reason);
             return 'exhausted';
@@ -382,13 +435,67 @@ function process_retry_doc($db, $docRef, array $data, string $workerId): string
 
         return 'succeeded';
     } catch (SmsProviderTimeoutException $e) {
-        return reschedule_retry_doc($db, $docRef, $data, $newAttempts, $maxAttempts, $e->getMessage(), $e->provider ?: ($data['provider'] ?? null), $e->retryAfterSeconds);
+        if ($e->requestMayHaveReachedProvider) {
+            $reason = 'Provider outcome unconfirmed; automatic retry stopped to prevent duplicates. ' . $e->getMessage();
+            finalize_retry_ambiguous($db, $docRef, $data, $newAttempts, $reason);
+            return 'outcome_unknown';
+        }
+        $providerHttpStatus = retry_extract_http_code([], $e->getMessage());
+        $retryOutcome = reschedule_retry_doc($db, $docRef, $data, $newAttempts, $maxAttempts, $e->getMessage(), $e->provider ?: ($data['provider'] ?? null), $e->retryAfterSeconds);
+        if ($retryOutcome === 'exhausted' && $providerHttpStatus !== null) {
+            retry_refund_explicit_provider_rejection($data, $locationId, $providerHttpStatus);
+        }
+        return $retryOutcome;
     } catch (\Throwable $e) {
         if (retry_is_transient_provider_failure($providerPref ?? ($data['provider'] ?? null), $e->getMessage())) {
-            return reschedule_retry_doc($db, $docRef, $data, $newAttempts, $maxAttempts, $e->getMessage(), $providerPref ?? ($data['provider'] ?? null));
+            $providerHttpStatus = retry_extract_http_code([], $e->getMessage());
+            $retryOutcome = reschedule_retry_doc($db, $docRef, $data, $newAttempts, $maxAttempts, $e->getMessage(), $providerPref ?? ($data['provider'] ?? null));
+            if ($retryOutcome === 'exhausted' && $providerHttpStatus !== null) {
+                retry_refund_explicit_provider_rejection($data, $locationId, $providerHttpStatus);
+            }
+            return $retryOutcome;
+        }
+        $providerHttpStatus = retry_extract_http_code([], $e->getMessage());
+        if ($providerHttpStatus === 408 || ($providerHttpStatus !== null && $providerHttpStatus >= 500 && $providerHttpStatus < 600)) {
+            $reason = 'Provider outcome unconfirmed; automatic retry stopped to prevent duplicates. ' . $e->getMessage();
+            finalize_retry_ambiguous($db, $docRef, $data, $newAttempts, $reason);
+            return 'outcome_unknown';
+        }
+        if ($providerHttpStatus !== null) {
+            retry_refund_explicit_provider_rejection($data, $locationId, $providerHttpStatus);
         }
         finalize_retry_exhausted($db, $docRef, $data, $newAttempts, $e->getMessage());
         return 'exhausted';
+    }
+}
+
+function finalize_retry_ambiguous($db, $docRef, array $data, int $attempt, string $reason): void
+{
+    $nowTs = new \Google\Cloud\Core\Timestamp(new \DateTime());
+    $providerHttpStatus = retry_extract_http_code([], $reason);
+    update_queue_doc($docRef, [
+        'status' => 'outcome_unknown',
+        'attempts' => $attempt,
+        'last_error' => $reason,
+        'worker_id' => null,
+        'lease_expires_at' => null,
+        'updated_at' => $nowTs,
+    ]);
+
+    update_retry_content_marker($db, $data, 'outcome_unknown');
+    try {
+        retry_message_event($db, $data, [
+            'origin' => 'retry_worker_outcome_unknown',
+            'status' => 'Pending',
+            'provider_error' => $reason,
+            'provider_http_status' => $providerHttpStatus,
+            'delivery_outcome' => 'unknown',
+            'retry_doc_id' => $docRef->id(),
+            'retry_status' => 'outcome_unknown',
+            'suppress_provider_reference' => true,
+        ]);
+    } catch (\Throwable $e) {
+        error_log('[retry_sms_queue][AMBIGUOUS_MSG_UPDATE_FAIL] ' . $e->getMessage());
     }
 }
 
@@ -434,29 +541,9 @@ function finalize_retry_exhausted($db, $docRef, array $data, int $finalAttempts,
         }
     }
 
-    $billingCharged = (bool)($data['billing_charged'] ?? true);
-    $requiredCredits = (int)($data['required_credits'] ?? 0);
-    if (!$billingCharged || $requiredCredits <= 0) {
-        return;
-    }
-
-    try {
-        $creditManager = new CreditManager();
-        $billingRef = (string)($data['billing_reference_id'] ?? $docRef->id());
-        if (!empty($data['using_free_credits'])) {
-            $creditManager->refundTrialUsageOnTimeout($locationId, $requiredCredits, $billingRef);
-        } else {
-            $creditManager->refundRetryTimeout(
-                $locationId,
-                $requiredCredits,
-                $billingRef,
-                (string)($data['agency_id'] ?? ''),
-                (bool)($data['billing_master_lock'] ?? false)
-            );
-        }
-    } catch (\Throwable $e) {
-        error_log('[retry_sms_queue][CREDIT_REFUND_FAIL] ' . $e->getMessage());
-    }
+    // Exhausted transient retries are not proof of a provider request rejection.
+    // Keep the charge pending reconciliation; only an explicit provider 4xx
+    // rejection is refundable. Delivery failures also remain billable.
 }
 
 function load_due_retry_documents($db): array

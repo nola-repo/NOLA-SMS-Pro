@@ -1723,7 +1723,7 @@ class NotificationService
     /**
      * Syncs the latest credit balance for a subaccount location to its contact in central GHL location.
      */
-    public static function syncCentralBalanceContact($db, string $locationId, int $newBalance): ?string
+    public static function syncCentralBalanceContact($db, string $locationId, int $newBalance, bool $throwOnFailure = false): ?string
     {
         try {
             $details = self::getAccountDetails($db, $locationId);
@@ -1741,6 +1741,9 @@ class NotificationService
             $contactId = null;
             $searchUrl  = '/contacts/?locationId=' . urlencode($centralLocationId) . '&query=' . urlencode($email);
             $searchResp = $ghlClient->request('GET', $searchUrl);
+            if ((int)($searchResp['status'] ?? 0) !== 200) {
+                throw new \RuntimeException('GHL contact lookup failed (HTTP ' . (int)($searchResp['status'] ?? 0) . ').');
+            }
             if ($searchResp['status'] === 200) {
                 $searchData = json_decode($searchResp['body'], true);
                 $contacts   = $searchData['contacts'] ?? $searchData['data'] ?? [];
@@ -1758,7 +1761,9 @@ class NotificationService
                 return null;
             }
 
-            $fieldIdMap = self::resolveCentralGhlCustomFieldIds($db, $ghlClient, $centralLocationId, true);
+            // Reuse the cached field map when possible. A forced refresh here
+            // added an avoidable GHL request to every balance synchronization.
+            $fieldIdMap = self::resolveCentralGhlCustomFieldIds($db, $ghlClient, $centralLocationId, false);
             $balanceFieldId = $fieldIdMap['nola_sms_balance'] ?? null;
 
             $customFieldItem = [
@@ -1773,11 +1778,17 @@ class NotificationService
             $updatePayload = [
                 'customFields' => [$customFieldItem]
             ];
-            $ghlClient->request('PUT', "/contacts/{$contactId}", json_encode($updatePayload));
+            $updateResp = $ghlClient->request('PUT', "/contacts/{$contactId}", json_encode($updatePayload));
+            if ((int)($updateResp['status'] ?? 0) < 200 || (int)($updateResp['status'] ?? 0) >= 300) {
+                throw new \RuntimeException('GHL contact balance update failed (HTTP ' . (int)($updateResp['status'] ?? 0) . ').');
+            }
 
             return $contactId;
         } catch (\Throwable $e) {
             error_log("[syncCentralBalanceContact] Exception for location {$locationId}: " . $e->getMessage());
+            if ($throwOnFailure) {
+                throw $e;
+            }
             return null;
         }
     }

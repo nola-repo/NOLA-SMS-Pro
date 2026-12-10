@@ -35,7 +35,10 @@ class MessageSyncService
             $providerReferenceId = self::firstNonEmpty([
                 $event['provider_reference_id'] ?? null,
                 $event['provider_message_id'] ?? null,
-                $event['message_id'] ?? null,
+                // Outbound message_id is usually a local document ID or a
+                // GHL ID, not a provider reference. Only inbound events may
+                // use it as a provider-side identifier fallback.
+                !$isOutbound ? ($event['message_id'] ?? null) : null,
             ]);
             $providerMessageId = self::firstNonEmpty([
                 $event['provider_message_id'] ?? null,
@@ -72,8 +75,10 @@ class MessageSyncService
             'provider_reference_id' => $providerReferenceId,
             'provider_message_id' => $providerMessageId,
             'provider_status' => $event['provider_status'] ?? null,
+            'provider_http_status' => $event['provider_http_status'] ?? null,
             'provider_response' => $event['provider_response'] ?? null,
             'provider_error' => $event['provider_error'] ?? null,
+            'delivery_outcome' => $event['delivery_outcome'] ?? null,
             'status_group' => $activityMeta['status_group'] ?? null,
             'error_category' => $activityMeta['error_category'] ?? null,
             'severity' => $activityMeta['severity'] ?? null,
@@ -121,7 +126,9 @@ class MessageSyncService
                 'provider_reference_id' => $providerReferenceId,
                 'provider_message_id' => $providerMessageId,
                 'provider_status' => $event['provider_status'] ?? null,
+                'provider_http_status' => $event['provider_http_status'] ?? null,
                 'provider_error' => $event['provider_error'] ?? null,
+                'delivery_outcome' => $event['delivery_outcome'] ?? null,
                 'provider_response' => $event['provider_response'] ?? null,
                 'status_group' => $activityMeta['status_group'] ?? null,
                 'error_category' => $activityMeta['error_category'] ?? null,
