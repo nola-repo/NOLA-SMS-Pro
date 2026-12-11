@@ -36,10 +36,14 @@ steps:
       - '30'
       - '--memory'
       - '1Gi'
+      # ghl_provider.php replies to GHL first, then bills and sends the SMS.
+      # With request-only CPU, that post-response work is starved and the
+      # provider call times out. Keep CPU allocated for the instance lifetime.
+      - '--no-cpu-throttling'
       - '--allow-unauthenticated'
 
 images:
   - 'gcr.io/$PROJECT_ID/sms-api-staging:latest'
 
 options:
-  logging: CLOUD_LOGGING_ONLY
+  logging: CLOUD_LOGGING_ONLY

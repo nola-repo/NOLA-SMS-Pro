@@ -217,6 +217,7 @@ class SemaphoreBalanceFetcher
                     'credits'     => (int) ($check['credits'] ?? 0),
                     'error'       => null,
                     'fetched_via' => 'live_api',
+                    'last_live_at' => (new \DateTimeImmutable())->format(\DateTimeInterface::ATOM),
                 ];
                 // Warm Tier 2 (Redis) and Tier 3 (Firestore) with good data
                 NolaCache::set($redisCacheKey, $result, 900);
@@ -235,6 +236,7 @@ class SemaphoreBalanceFetcher
                         'credits'     => $lkg['credits'],
                         'error'       => null,
                         'fetched_via' => 'firestore_lkg',
+                        'last_live_at' => $lkg['updated_at'],
                     ];
                     // Re-warm Redis so the next request doesn't hit Firestore again
                     NolaCache::set($redisCacheKey, $result, 300);
@@ -268,6 +270,7 @@ class SemaphoreBalanceFetcher
                         'credits'     => $lkg['credits'],
                         'error'       => null,
                         'fetched_via' => 'firestore_lkg',
+                        'last_live_at' => $lkg['updated_at'],
                     ];
                     NolaCache::set($redisCacheKey, $result, 300);
                 } elseif (!empty($fallbackData['provider_credit_balance'])) {
@@ -356,6 +359,7 @@ class SemaphoreBalanceFetcher
                 'credits'     => $lkg['credits'],
                 'error'       => null,
                 'fetched_via' => 'firestore_lkg',
+                'last_live_at' => $lkg['updated_at'],
             ];
             NolaCache::set($redisCacheKey, $result, 300);
             $this->balanceCache[$cacheId] = $result;
@@ -609,6 +613,47 @@ class SemaphoreBalanceFetcher
     }
 
     /**
+     * Order keys so the one with the oldest (or no) last-known-good balance is
+     * fetched first.
+     */
+    private function orderKeysByStaleness(string $providerKey, array $keys): array
+    {
+        $lkgData = [];
+        try {
+            $snap = get_firestore()->collection('admin_config')->document('provider_balance_lkg')->snapshot();
+            $lkgData = $snap->exists() ? $snap->data() : [];
+        } catch (\Throwable $e) {
+            error_log("[SemaphoreBalanceFetcher] orderKeysByStaleness read failed ({$providerKey}): " . $e->getMessage());
+        }
+
+        $ages = [];
+        foreach ($keys as $i => $key) {
+            $updatedAt = (string)($lkgData[$providerKey . '_' . md5($key)]['updated_at'] ?? '');
+            $ts = $updatedAt !== '' ? strtotime($updatedAt) : false;
+            $ages[$i] = $ts === false ? 0 : $ts;
+        }
+        asort($ages, SORT_NUMERIC);
+        $ordered = [];
+        foreach (array_keys($ages) as $i) {
+            $ordered[] = $keys[$i];
+        }
+        return $ordered;
+    }
+
+    /**
+     * A balance is stale when it was not fetched live and the last live read is
+     * missing or older than 24 hours.
+     */
+    private function isStaleBalance(array $bal): bool
+    {
+        if (($bal['fetched_via'] ?? '') === 'live_api') {
+            return false;
+        }
+        $last = isset($bal['last_live_at']) ? strtotime((string)$bal['last_live_at']) : false;
+        return $last === false || (time() - $last) > 86400;
+    }
+
+    /**
      * Gather dashboard summary across all connected accounts.
      */
     public function getDashboardSummary($db): array
@@ -648,6 +693,13 @@ class SemaphoreBalanceFetcher
         $semKeys = array_values(array_unique($semKeys));
         $uniKeys = array_values(array_unique($uniKeys));
 
+        // Semaphore's /account endpoint rate-limits back-to-back calls, so only the
+        // first key per run reliably gets a live balance; the rest fall back to
+        // last-known-good. A fixed order meant the same key was never refreshed
+        // (the legacy key sat on a September balance while its sends failed).
+        // Refresh the stalest key first so every key gets a live read in turn.
+        $semKeys = $this->orderKeysByStaleness('semaphore', $semKeys);
+
         // 3. Calculate Semaphore totals
         // Pacing: Semaphore's API rate-limits concurrent requests (HTTP 429).
         // Sleep 300ms between each key to stay within the rate limit when multiple
@@ -655,14 +707,37 @@ class SemaphoreBalanceFetcher
         $semTotalCredits  = 0;
         $semConnectedAccs = 0;
         $semFetchSources  = [];
+        $semStaleAccs     = 0;
+        $semAccounts      = [];
         foreach ($semKeys as $index => $key) {
             if ($index > 0) {
                 usleep(300000); // 300ms pacing between Semaphore API calls
             }
             $bal = $this->fetchBalance('semaphore', $key);
+            $isStale = $this->isStaleBalance($bal);
+            $semAccounts[] = [
+                'key_hash'     => md5($key),
+                'status'       => $bal['status'],
+                'credits'      => (int)($bal['credits'] ?? 0),
+                'fetched_via'  => $bal['fetched_via'] ?? 'none',
+                'last_live_at' => $bal['last_live_at'] ?? null,
+                'stale'        => $isStale,
+            ];
+            if ($isStale) {
+                $semStaleAccs++;
+                error_log(json_encode([
+                    'event'        => 'provider_balance_stale',
+                    'provider'     => 'semaphore',
+                    'key_hash'     => md5($key),
+                    'credits'      => (int)($bal['credits'] ?? 0),
+                    'last_live_at' => $bal['last_live_at'] ?? null,
+                ]));
+            }
             if ($bal['status'] === 'active') {
                 $semTotalCredits += max(0, (int)$bal['credits']);
-                $semConnectedAccs++;
+                if (!$isStale) {
+                    $semConnectedAccs++;
+                }
                 // Track how this balance was sourced for data-quality metadata
                 $semFetchSources[] = $bal['fetched_via'] ?? 'none';
             }
@@ -700,6 +775,10 @@ class SemaphoreBalanceFetcher
                 'connected_accounts' => $semConnectedAccs,
                 // Data-quality: how the aggregated balance was sourced
                 'fetched_via'        => $semFetchedVia,
+                // Balances older than 24h are last-known-good, not live; a
+                // depleted or disabled account can hide behind them.
+                'stale_accounts'     => $semStaleAccs,
+                'accounts'           => $semAccounts,
             ],
             'unisms' => [
                 'name'               => 'UniSMS',
