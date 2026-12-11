@@ -1221,6 +1221,7 @@ $gateway_errors = [];
 $total_status = 200;
 $provider_http_status = null;
 $providerOutcomeAmbiguous = false;
+$providerConfirmedRejection = false;
 $chosenProvider = 'semaphore';
 
 NolaPerformance::end('pre_provider');
@@ -1270,11 +1271,15 @@ try {
     $gateway_errors = $gatewaySummary['errors'];
     $provider_http_status = $gatewaySummary['provider_http_status'];
     $total_status = $gatewaySummary['http_status'];
+    // The provider answered and refused the send: nothing went out, so refund it.
+    $providerConfirmedRejection = $e instanceof SmsProviderRejectedException;
     $providerOutcomeAmbiguous = $e instanceof SmsProviderTimeoutException
         && $e->requestMayHaveReachedProvider;
-    $providerOutcomeAmbiguous = $providerOutcomeAmbiguous
+    $providerOutcomeAmbiguous = !$providerConfirmedRejection && (
+        $providerOutcomeAmbiguous
         || $provider_http_status === 408
-        || ($provider_http_status !== null && $provider_http_status >= 500 && $provider_http_status < 600);
+        || ($provider_http_status !== null && $provider_http_status >= 500 && $provider_http_status < 600)
+    );
     
     $persistedError = $providerOutcomeAmbiguous
         ? 'Provider outcome unconfirmed; verify provider records before retrying. ' . $e->getMessage()
@@ -1301,7 +1306,7 @@ try {
     }
 }
 
-if ($provider_http_status === 408 || ($provider_http_status !== null && $provider_http_status >= 500 && $provider_http_status < 600)) {
+if (!$providerConfirmedRejection && ($provider_http_status === 408 || ($provider_http_status !== null && $provider_http_status >= 500 && $provider_http_status < 600))) {
     $providerOutcomeAmbiguous = true;
     foreach ($all_results as &$failedResult) {
         if (is_array($failedResult) && ProviderResultService::isFailedStatus($failedResult['status'] ?? null)) {
@@ -1327,10 +1332,12 @@ NolaPerformance::end('provider_send');
 
 // Refund only a definitive provider request rejection. HTTP 408, provider 5xx,
 // and transport timeouts can have ambiguous acceptance and must be reconciled.
-$isExplicit4xxRejection = $provider_http_status !== null
+$isExplicit4xxRejection = $providerConfirmedRejection || (
+    $provider_http_status !== null
     && $provider_http_status >= 400
     && $provider_http_status < 500
-    && $provider_http_status !== 408;
+    && $provider_http_status !== 408
+);
 $rejectedRecipients = 0;
 $resolvedProvider = SenderResolver::normalizeProvider($chosenProvider);
 if ($resolvedProvider === 'unisms' && !empty($all_results)) {

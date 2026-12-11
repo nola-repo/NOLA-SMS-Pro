@@ -160,9 +160,11 @@ function retry_is_transient_provider_failure(?string $provider, ?string $error, 
     return false;
 }
 
-function retry_refund_explicit_provider_rejection(array $data, string $locationId, int $httpCode): void
+function retry_refund_explicit_provider_rejection(array $data, string $locationId, int $httpCode, bool $confirmedRejection = false): void
 {
-    if ($httpCode < 400 || $httpCode >= 500 || $httpCode === 408) {
+    // A confirmed rejection (SmsProviderRejectedException) carries HTTP 500 but
+    // nothing was sent, so it is refundable like a 4xx.
+    if (!$confirmedRejection && ($httpCode < 400 || $httpCode >= 500 || $httpCode === 408)) {
         return;
     }
 
@@ -446,6 +448,12 @@ function process_retry_doc($db, $docRef, array $data, string $workerId): string
             retry_refund_explicit_provider_rejection($data, $locationId, $providerHttpStatus);
         }
         return $retryOutcome;
+    } catch (SmsProviderRejectedException $e) {
+        // The provider answered and refused the send: nothing went out. Stop
+        // retrying, mark it Failed, and refund the charge.
+        retry_refund_explicit_provider_rejection($data, $locationId, $e->providerHttpStatus, true);
+        finalize_retry_exhausted($db, $docRef, $data, $newAttempts, $e->getMessage());
+        return 'exhausted';
     } catch (\Throwable $e) {
         if (retry_is_transient_provider_failure($providerPref ?? ($data['provider'] ?? null), $e->getMessage())) {
             $providerHttpStatus = retry_extract_http_code([], $e->getMessage());

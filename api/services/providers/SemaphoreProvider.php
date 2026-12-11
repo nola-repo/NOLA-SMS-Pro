@@ -485,6 +485,20 @@ class SemaphoreProvider implements SmsProviderInterface
         return substr($detail, 0, 300);
     }
 
+    private function containsMessageId($decoded): bool
+    {
+        if (!is_array($decoded)) {
+            return false;
+        }
+        $found = false;
+        array_walk_recursive($decoded, function ($value, $key) use (&$found) {
+            if ($key === 'message_id' && $value !== null && $value !== '') {
+                $found = true;
+            }
+        });
+        return $found;
+    }
+
     public function sendSingle(string $number, string $message, string $senderId, ?string $apiKey = null): array
     {
         return $this->sendBulk([$number], $message, $senderId, $apiKey);
@@ -588,6 +602,19 @@ class SemaphoreProvider implements SmsProviderInterface
                 $numbers[0] ?? '',
                 $result['retryAfterSeconds'] ?? null,
                 true
+            );
+        }
+
+        if ($httpCode === 500 && !$this->containsMessageId($decoded)) {
+            // Semaphore answered with an error and issued no message ID. In
+            // production this has come back in ~80ms for every send on a
+            // failing account, so treat it as a refusal: mark Failed and
+            // refund. 502/503/504 can come from a proxy after the origin
+            // accepted the request, so those stay ambiguous below.
+            throw new SmsProviderRejectedException(
+                'Semaphore request rejected (HTTP 500): ' . ($errorDetail !== '' ? $errorDetail : 'no error detail returned'),
+                'semaphore',
+                500
             );
         }
 
