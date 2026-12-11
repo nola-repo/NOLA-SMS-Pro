@@ -461,6 +461,30 @@ class SemaphoreProvider implements SmsProviderInterface
         ];
     }
 
+    /**
+     * Readable, bounded reason from a non-2xx Semaphore body, with the API key redacted.
+     */
+    private function providerErrorDetail($decoded, $rawResponse, string $apiKey): string
+    {
+        $detail = '';
+        if (is_array($decoded)) {
+            $parts = [];
+            array_walk_recursive($decoded, function ($value, $key) use (&$parts) {
+                if (is_scalar($value) && trim((string)$value) !== '') {
+                    $parts[] = (is_string($key) ? $key . ': ' : '') . trim((string)$value);
+                }
+            });
+            $detail = implode('; ', $parts);
+        }
+        if ($detail === '' && is_string($rawResponse)) {
+            $detail = trim((string)preg_replace('/\s+/', ' ', strip_tags($rawResponse)));
+        }
+        if ($apiKey !== '') {
+            $detail = str_replace($apiKey, '[redacted]', $detail);
+        }
+        return substr($detail, 0, 300);
+    }
+
     public function sendSingle(string $number, string $message, string $senderId, ?string $apiKey = null): array
     {
         return $this->sendBulk([$number], $message, $senderId, $apiKey);
@@ -527,6 +551,23 @@ class SemaphoreProvider implements SmsProviderInterface
         $httpCode = $result['httpCode'];
         $decoded  = json_decode($result['response'], true);
 
+        $errorDetail = '';
+        if ($httpCode < 200 || $httpCode >= 300) {
+            // Semaphore error bodies are often field arrays (e.g. {"sendername":["..."]})
+            // or HTML, which the message/error lookups below cannot read. Keep the
+            // provider's own reason so a 500 is diagnosable instead of generic.
+            $errorDetail = $this->providerErrorDetail($decoded, $result['response'], $resolvedKey);
+            error_log(json_encode([
+                'event'        => 'semaphore_error_response',
+                'operation'    => 'message_send',
+                'request_id'   => $this->currentRequestId(),
+                'http_code'    => $httpCode,
+                'key_hash'     => md5($resolvedKey),
+                'sender_id'    => $senderId,
+                'error_detail' => $errorDetail !== '' ? $errorDetail : null,
+            ]));
+        }
+
         if ($httpCode === 429) {
             $msg = $decoded['message'] ?? $decoded['error'] ?? 'rate limited';
             throw new SemaphoreRateLimitException(
@@ -551,7 +592,7 @@ class SemaphoreProvider implements SmsProviderInterface
         }
 
         if ($httpCode >= 500 && $httpCode < 600) {
-            $msg = $decoded['message'] ?? $decoded['error'] ?? 'provider server error';
+            $msg = $errorDetail !== '' ? $errorDetail : 'provider server error';
             throw new SemaphoreTimeoutException(
                 'Semaphore returned HTTP ' . $httpCode . ' (provider server error): ' . $msg,
                 $msg,
@@ -574,7 +615,7 @@ class SemaphoreProvider implements SmsProviderInterface
         }
 
         if ($httpCode < 200 || $httpCode >= 300) {
-            $msg = $decoded['message'] ?? $decoded['error'] ?? 'Semaphore HTTP ' . $httpCode;
+            $msg = $errorDetail !== '' ? $errorDetail : 'Semaphore HTTP ' . $httpCode;
             throw new \Exception("Semaphore request rejected (HTTP {$httpCode}): " . $msg);
         }
 

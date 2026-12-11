@@ -37,6 +37,10 @@ steps:
       - '30'
       - '--memory'
       - '1Gi'
+      # ghl_provider.php replies to GHL first, then bills and sends the SMS.
+      # With request-only CPU, that post-response work is starved and the
+      # provider call times out. Keep CPU allocated for the instance lifetime.
+      - '--no-cpu-throttling'
       # Redis is optional cache only. Removing these env vars lets the app use
       # in-process fallback cache and allows Memorystore/VPC cleanup.
       - '--remove-env-vars'
