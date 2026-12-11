@@ -82,6 +82,24 @@ class SmsProviderTimeoutException extends \RuntimeException
     }
 }
 
+/**
+ * The provider answered the send request with an error and issued no message
+ * ID, so nothing was sent. Unlike a timeout this is not ambiguous: callers
+ * mark the message Failed and refund the charge.
+ */
+class SmsProviderRejectedException extends \RuntimeException
+{
+    public string $provider;
+    public int $providerHttpStatus;
+
+    public function __construct(string $message, string $provider, int $providerHttpStatus)
+    {
+        parent::__construct($message);
+        $this->provider = $provider;
+        $this->providerHttpStatus = $providerHttpStatus;
+    }
+}
+
 class SemaphoreTimeoutException extends SmsProviderTimeoutException
 {
     public function __construct(

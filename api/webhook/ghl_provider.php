@@ -1015,6 +1015,7 @@ $smsStatus = 502;
 $gateway_error = 'Unknown gateway error';
 $providerHttpStatus = null;
 $providerOutcomeAmbiguous = false;
+$providerConfirmedRejection = false;
 
 // Micro-pacing jitter (50ms - 150ms) to smooth out simultaneous sign-up webhook bursts
 usleep(random_int(50000, 150000));
@@ -1280,6 +1281,7 @@ try {
     $smsStatus = $gatewaySummary['http_status'];
     $providerHttpStatus = $gatewaySummary['provider_http_status'];
     $gateway_error = $e->getMessage();
+    $providerConfirmedRejection = $e instanceof SmsProviderRejectedException;
     error_log("[ghl_provider] Gateway send failed: " . $gateway_error);
 }
 
@@ -1301,13 +1303,19 @@ if (!$gatewayAccepted) {
     // provider request rejection; ambiguous outcomes remain charged pending review.
     error_log('[ghl_provider][PROVIDER_FAILED_POST_FLUSH] ' . ucfirst($chosenProvider) . ' rejected msg for loc=' . $locationId . ' msgId=' . $messageId . ' status=' . $smsStatus);
 
-    $providerOutcomeAmbiguous = $providerOutcomeAmbiguous
+    // A confirmed rejection carries HTTP 500 but nothing was sent, so it is
+    // neither ambiguous nor left charged.
+    $providerOutcomeAmbiguous = !$providerConfirmedRejection && (
+        $providerOutcomeAmbiguous
         || $providerHttpStatus === 408
-        || ($providerHttpStatus !== null && $providerHttpStatus >= 500 && $providerHttpStatus < 600);
-    $isExplicitProviderRejection = $providerHttpStatus !== null
+        || ($providerHttpStatus !== null && $providerHttpStatus >= 500 && $providerHttpStatus < 600)
+    );
+    $isExplicitProviderRejection = $providerConfirmedRejection || (
+        $providerHttpStatus !== null
         && $providerHttpStatus >= 400
         && $providerHttpStatus < 500
-        && $providerHttpStatus !== 408;
+        && $providerHttpStatus !== 408
+    );
 
     if (!$billingCharged) {
         error_log('[ghl_provider][PROVIDER_FAILED_POST_FLUSH] No billing charge recorded; skipping refund for msgId=' . $messageId);

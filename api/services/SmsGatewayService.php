@@ -298,7 +298,8 @@ class SmsGatewayService
                     ]));
                     // Preserve typed SmsProviderTimeoutException so callers (ghl_provider, send_sms)
                     // can queue the message for retry instead of marking it Failed immediately.
-                    if ($e instanceof SmsProviderTimeoutException) {
+                    // Preserve a confirmed rejection so callers refund it.
+                    if ($e instanceof SmsProviderTimeoutException || $e instanceof SmsProviderRejectedException) {
                         throw $e;
                     }
                     throw new \Exception("Semaphore transient network error ({$errMessage}). Preserved custom Sender ID {$senderId} without UniSMS substitution.");
@@ -338,6 +339,14 @@ class SmsGatewayService
                     }
                     if ($e instanceof SmsProviderTimeoutException) {
                         throw $e;
+                    }
+                    if ($e instanceof SmsProviderRejectedException) {
+                        // Semaphore refused it and the fallback did not send it either.
+                        throw new SmsProviderRejectedException(
+                            "Primary send failed ({$errMessage}) and fallback send failed: " . $fbEx->getMessage(),
+                            $e->provider,
+                            $e->providerHttpStatus
+                        );
                     }
                     throw new \Exception("Primary send failed ({$errMessage}) and fallback send failed: " . $fbEx->getMessage());
                 }
